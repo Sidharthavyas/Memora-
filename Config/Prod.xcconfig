@@ -1,0 +1,23 @@
+// Prod.xcconfig
+// Production release configuration.
+//
+// IMPORTANT: replace the reserved .example endpoint with the HTTPS origin of
+// your deployed Memora backend before archiving for TestFlight/App Store.
+// Scripts/release_preflight.sh intentionally fails while this placeholder is
+// present so recognised handwriting cannot be sent to an assumed host.
+
+#include "Base.xcconfig"
+
+MemoraEnvironment = production
+MemoraAPIBaseURL = https:/$()/api.memora.example
+
+// MemoraEnvironment / MemoraAPIBaseURL reach the app through Config/Info.plist,
+// which substitutes these two build settings. There is deliberately no
+// INFOPLIST_KEY_ line for them: Xcode only injects Info.plist keys it defines
+// itself and drops unknown ones silently, which is what hid the wrong backend
+// address on device for so long.
+
+// Machine-local overrides — signing team, LAN backend address, personal bundle
+// identifier. Optional include, so the project still builds when the file is
+// absent. Last include wins, so anything set there overrides the above.
+#include? "LocalOverrides.xcconfig"

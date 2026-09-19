@@ -1,0 +1,36 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "memora-api",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-09-05",
+  "workers_dev": true,
+  "secrets": {
+    "required": ["GEMINI_API_KEY"]
+  },
+  "vars": {
+    "AI_PROVIDER": "gemini",
+    "AI_MODEL": "gemini-3.5-flash",
+    // A day summary with a thinking model measures 15-40s. At 20s the first
+    // attempt was aborted mid-generation every time, so the retry doubled the
+    // wall clock and the app timed out before the Worker answered.
+    "AI_TIMEOUT_MS": "45000",
+    "AI_MAX_RETRIES": "1",
+    // Fallback models, tried in order when the primary is rate-limited or
+    // unavailable. Only used when GROQ_API_KEY is set. The chain including the
+    // primary model is capped at three, so this may name at most two.
+    // Verify against https://console.groq.com/docs/models before changing.
+    "GROQ_MODELS": "llama-3.3-70b-versatile,openai/gpt-oss-120b",
+    // Gemini 3.x spends "thinking" tokens out of this same budget — a day
+    // summary was costing ~1,800 of them before the JSON even started, which
+    // truncated the response and surfaced as malformed_response.
+    "AI_MAX_OUTPUT_TOKENS": "8192",
+    "MAX_DAILY_SUMMARY_BYTES": "240000",
+    "MAX_DAILY_SUMMARY_NOTES": "300",
+    "RATE_LIMIT_WINDOW_MS": "60000",
+    "RATE_LIMIT_MAX_REQUESTS": "8",
+    "DAILY_SUMMARY_MAX_PER_IP_PER_DAY": "60",
+    "RATE_LIMIT_MAX_ENTRIES": "2000",
+    "DEDUPE_RESULT_TTL_MS": "900000",
+    "DEDUPE_MAX_ENTRIES": "500"
+  }
+}

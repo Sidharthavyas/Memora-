@@ -1,0 +1,1539 @@
+//
+//  NotebookStore.swift
+//  Memora
+//
+//  All notebook writes, off the main thread.
+//
+//  This is a `@ModelActor`, so every operation runs on its own SwiftData
+//  context on a background executor. Nothing here ever blocks the pen:
+//  autosaving a large drawing, upserting a note after recognition and
+//  recording the last writing position all happen away from the main actor.
+//
+//  Model objects never cross the actor boundary. Every method returns plain
+//  Sendable values, which is both a concurrency requirement and a useful
+//  discipline: the UI reads through `@Query` on the main context, and this
+//  actor owns writing.
+//
+
+import Foundation
+import SwiftData
+
+@ModelActor
+actor NotebookStore {
+
+    // MARK: - Value types crossing the boundary
+
+    struct SegmentDescriptor: Sendable, Identifiable {
+        let id: UUID
+        let index: Int
+        let typedText: String
+        let typedTextStyle: TypedTextStyle
+        let hasContent: Bool
+    }
+
+    struct SegmentWrite: Sendable {
+        let id: UUID
+        let drawingData: Data?
+        let typedText: String
+        let typedTextStyle: TypedTextStyle
+        let hasContent: Bool
+
+        init(
+            id: UUID,
+            drawingData: Data?,
+            typedText: String,
+            typedTextStyle: TypedTextStyle = .default,
+            hasContent: Bool
+        ) {
+            self.id = id
+            self.drawingData = drawingData
+            self.typedText = typedText
+            self.typedTextStyle = typedTextStyle
+            self.hasContent = hasContent
+        }
+    }
+
+    struct ExportSegmentSnapshot: Sendable, Identifiable {
+        let id: UUID
+        let index: Int
+        let drawingData: Data?
+        let typedText: String
+        let typedTextStyle: TypedTextStyle
+        let hasContent: Bool
+    }
+
+    struct DetectionDescriptor: Sendable, Identifiable {
+        let id: UUID
+        let kind: DetectionKind
+        let title: String
+        let subtitle: String
+        let location: NotebookLocation?
+        let noteID: UUID?
+        let relatedEventID: UUID?
+        let relatedTaskID: UUID?
+    }
+
+    // MARK: - Document
+
+    /// The identity of the one notebook.
+    ///
+    /// Deterministic rather than random, so the notebook engine can be built
+    /// synchronously at launch instead of the app having to wait on a store
+    /// query before it has anything to show. Older random-id documents are
+    /// atomically adopted by `ensurePrimaryDocument`, including every stored
+    /// note and viewport address.
+    static let canonicalPrimaryDocumentID = UUID(uuidString: "4D9E1C25-6B58-4E2A-9F31-0A7C5E8B4A10")!
+
+    /// Returns the one notebook, creating it on first launch.
+    @discardableResult
+    func primaryDocumentID() -> UUID {
+        let descriptor = FetchDescriptor<NotebookDocument>(
+            sortBy: [SortDescriptor(\.createdAt, order: .forward)]
+        )
+        if let existing = try? modelContext.fetch(descriptor).first {
+            return existing.id
+        }
+        let document = NotebookDocument(id: Self.canonicalPrimaryDocumentID)
+        modelContext.insert(document)
+        save("create primary document")
+        return document.id
+    }
+
+    /// Guarantees the notebook with `id` exists. Called once at launch.
+    ///
+    /// If a notebook already exists under a different id — a notebook created
+    /// before the id became deterministic — that one is adopted by rewriting
+    /// its id, so no one loses a page to an implementation detail.
+    func ensurePrimaryDocument(id: UUID) {
+        if document(id) != nil { return }
+
+        let descriptor = FetchDescriptor<NotebookDocument>(
+            sortBy: [SortDescriptor(\.createdAt, order: .forward)]
+        )
+        if let existing = try? modelContext.fetch(descriptor).first {
+            let previousID = existing.id
+            existing.id = id
+
+            // Earlier builds may have created the primary document with a
+            // random UUID. Adopting the canonical id must migrate every stored
+            // address in the same save; changing only NotebookDocument.id
+            // would strand otherwise-valid Note/Continue-Writing anchors.
+            if previousID != id {
+                if let location = existing.lastWritingLocation {
+                    existing.lastWritingLocation = Self.readdress(location, to: id)
+                }
+                if let location = existing.lastViewedLocation {
+                    existing.lastViewedLocation = Self.readdress(location, to: id)
+                }
+
+                let noteDescriptor = FetchDescriptor<Note>(
+                    predicate: #Predicate { $0.notebookDocumentID == previousID }
+                )
+                for note in (try? modelContext.fetch(noteDescriptor)) ?? [] {
+                    note.notebookDocumentID = id
+                    if let location = note.location {
+                        note.location = Self.readdress(location, to: id)
+                    }
+                }
+
+                let detectionDescriptor = FetchDescriptor<MarginDetection>()
+                for detection in (try? modelContext.fetch(detectionDescriptor)) ?? [] {
+                    if let location = detection.location, location.documentID == previousID {
+                        detection.location = Self.readdress(location, to: id)
+                    }
+                }
+            }
+
+            save("adopt existing notebook")
+            return
+        }
+
+        modelContext.insert(NotebookDocument(id: id))
+        save("create primary document")
+    }
+
+    private static func readdress(_ location: NotebookLocation, to documentID: UUID) -> NotebookLocation {
+        NotebookLocation(
+            documentID: documentID,
+            segmentID: location.segmentID,
+            offsetY: location.offsetY,
+            offsetX: location.offsetX,
+            height: location.height
+        )
+    }
+
+    private func document(_ id: UUID) -> NotebookDocument? {
+        let descriptor = FetchDescriptor<NotebookDocument>(
+            predicate: #Predicate { $0.id == id }
+        )
+        return try? modelContext.fetch(descriptor).first
+    }
+
+    // MARK: - Segments
+
+    func loadSegmentDescriptors(documentID: UUID) -> [SegmentDescriptor] {
+        guard let document = document(documentID) else { return [] }
+        return document.orderedSegments.map {
+            SegmentDescriptor(
+                id: $0.id,
+                index: $0.index,
+                typedText: $0.typedText,
+                typedTextStyle: $0.typedTextStyle,
+                hasContent: $0.hasContent
+            )
+        }
+    }
+
+    /// Appends `count` segments starting at `startingAt`.
+    ///
+    /// This is the only way the notebook grows. Appending is idempotent with
+    /// respect to existing content: no existing segment's index, height or ink
+    /// is touched, which is precisely why extension can never move the page
+    /// under the user or invalidate a note's address.
+    func createSegments(documentID: UUID, startingAt: Int, count: Int) -> [SegmentDescriptor] {
+        guard let document = document(documentID), count > 0 else { return [] }
+
+        let existing = Set((document.segments ?? []).map(\.index))
+        var created: [SegmentDescriptor] = []
+
+        for offset in 0..<count {
+            let index = startingAt + offset
+            guard !existing.contains(index) else { continue }
+            let segment = NotebookSegment(index: index, document: document)
+            modelContext.insert(segment)
+            created.append(
+                SegmentDescriptor(
+                    id: segment.id,
+                    index: index,
+                    typedText: "",
+                    typedTextStyle: .default,
+                    hasContent: false
+                )
+            )
+        }
+
+        if !created.isEmpty {
+            document.updatedAt = .now
+            save("append \(created.count) segment(s)")
+        }
+        return created
+    }
+
+    func loadDrawingData(segmentID: UUID) -> Data? {
+        let descriptor = FetchDescriptor<NotebookSegment>(
+            predicate: #Predicate { $0.id == segmentID }
+        )
+        return (try? modelContext.fetch(descriptor).first)?.drawingData
+    }
+
+    /// Immutable, ordered content snapshots for export. Empty trailing runway
+    /// segments are intentionally omitted so a new notebook does not export
+    /// blank pages.
+    func loadExportSegments(documentID: UUID) -> [ExportSegmentSnapshot] {
+        guard let document = document(documentID) else { return [] }
+        let ordered = document.orderedSegments
+        guard let lastContentIndex = ordered.lastIndex(where: {
+            $0.hasContent || !$0.typedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else { return [] }
+        return ordered[...lastContentIndex].map { segment in
+                ExportSegmentSnapshot(
+                    id: segment.id,
+                    index: segment.index,
+                    drawingData: segment.drawingData,
+                    typedText: segment.typedText,
+                    typedTextStyle: segment.typedTextStyle,
+                    hasContent: segment.hasContent
+                )
+            }
+    }
+
+    /// Persists ink for a batch of segments. The return value is an
+    /// acknowledgement from SwiftData: the notebook engine keeps segments
+    /// dirty and retries when a persistent-store save fails.
+    @discardableResult
+    func writeSegments(_ writes: [SegmentWrite]) -> Bool {
+        guard !writes.isEmpty else { return true }
+        var missingSegment = false
+        var writtenCount = 0
+        for write in writes {
+            let id = write.id
+            let descriptor = FetchDescriptor<NotebookSegment>(
+                predicate: #Predicate { $0.id == id }
+            )
+            guard let segment = try? modelContext.fetch(descriptor).first else {
+                // Never acknowledge a batch as fully persisted when a live
+                // segment cannot be resolved. The engine will retain the
+                // authoritative in-memory PKDrawing and retry instead of
+                // silently marking potentially unsaved ink clean.
+                missingSegment = true
+                Log.error(Log.store, "missing notebook segment while saving \(Log.tag(id))")
+                continue
+            }
+            segment.drawingData = write.drawingData
+            segment.typedText = write.typedText
+            segment.typedTextStyle = write.typedTextStyle
+            segment.hasContent = write.hasContent
+            segment.updatedAt = .now
+            segment.document?.updatedAt = .now
+            writtenCount += 1
+        }
+        let didSave = save("write \(writtenCount) segment(s)")
+        return didSave && !missingSegment
+    }
+
+    // MARK: - Continue writing
+
+    func recordLastWritingLocation(documentID: UUID, location: NotebookLocation, at date: Date) {
+        guard let document = document(documentID) else { return }
+        document.lastWritingLocation = location
+        document.lastWritingAt = date
+        document.updatedAt = date
+        save("record last writing location")
+    }
+
+    func lastWritingLocation(documentID: UUID) -> NotebookLocation? {
+        document(documentID)?.lastWritingLocation
+    }
+
+    func lastWritingDate(documentID: UUID) -> Date? {
+        document(documentID)?.lastWritingAt
+    }
+
+    func recordLastViewedLocation(documentID: UUID, location: NotebookLocation) {
+        guard let document = document(documentID) else { return }
+        document.lastViewedLocation = location
+        save("record last viewed location")
+    }
+
+    func lastViewedLocation(documentID: UUID) -> NotebookLocation? {
+        document(documentID)?.lastViewedLocation
+    }
+
+    // MARK: - Notes
+
+    /// Attaches recognised text to the note that owns a place on the page,
+    /// creating the note if this is new writing.
+    ///
+    /// "Owns a place on the page" means: same segment, and vertically
+    /// overlapping or immediately adjacent. That is what makes a note a
+    /// *region of the notebook* rather than a file — the user never creates
+    /// or names one, they just keep writing, and the writing they did in one
+    /// place stays one note.
+    @discardableResult
+    func upsertNote(
+        documentID: UUID,
+        location: NotebookLocation,
+        recognisedText: String,
+        displayPage: Int,
+        sourceKind: NoteSourceKind = .handwriting
+    ) -> UUID? {
+        guard let document = document(documentID) else { return nil }
+
+        let segmentID = location.segmentID
+        let descriptor = FetchDescriptor<Note>(
+            predicate: #Predicate { $0.notebookDocumentID == documentID }
+        )
+        let candidates = (try? modelContext.fetch(descriptor)) ?? []
+
+        let newRange = location.offsetY ... (location.offsetY + max(location.height, 1))
+
+        let match = candidates.first { note in
+            guard note.sourceKind == sourceKind,
+                  let existing = note.location, existing.segmentID == segmentID else { return false }
+            let range = existing.offsetY ... (existing.offsetY + max(existing.height, 1))
+            // Overlapping, or within one ruled line of each other.
+            return range.overlaps(newRange)
+                || abs(range.upperBound - newRange.lowerBound) < NotebookGeometry.ruleHeight * 1.5
+                || abs(newRange.upperBound - range.lowerBound) < NotebookGeometry.ruleHeight * 1.5
+        }
+
+        if let note = match {
+            let contentChanged = note.recognisedText != recognisedText
+            note.recognisedText = recognisedText
+            note.updatedAt = .now
+            note.ocrStatus = recognisedText.isEmpty ? .unavailable : .completed
+            note.title = Self.derivedTitle(from: recognisedText, fallback: note.title)
+            // The segmentation pass gives us the complete *current* bounds
+            // of this physical region. Keep the stable UUID, but replace the
+            // address with those bounds rather than only growing an old
+            // range. Otherwise erasing strokes that split one region into two
+            // can leave an oversized stale anchor which makes both regions
+            // match the same note on the next reconciliation pass.
+            note.location = location
+            note.displayPage = displayPage
+            if contentChanged {
+                markDailySummaryContentChanged(for: note.createdAt)
+            }
+            save("update note \(Log.tag(note.id))")
+            return note.id
+        }
+
+        let note = Note(
+            title: Self.derivedTitle(from: recognisedText, fallback: "Untitled"),
+            notebookDocumentID: documentID,
+            location: location,
+            sourceKind: sourceKind,
+            recognisedText: recognisedText,
+            ocrStatus: recognisedText.isEmpty ? .unavailable : .completed,
+            displayPage: displayPage
+        )
+        modelContext.insert(note)
+        document.updatedAt = .now
+        markDailySummaryContentChanged(for: note.createdAt)
+        save("create note \(Log.tag(note.id))")
+        return note.id
+    }
+
+    /// Removes derived notes whose source region no longer exists. Reconciliation
+    /// is scoped by source kind so keyboard text and Pencil ink cannot erase one
+    /// another's note identity. External Calendar/Reminders items are deliberately
+    /// left alone; those were created only after explicit user confirmation.
+    @discardableResult
+    func reconcileNotes(
+        documentID: UUID,
+        segmentID: UUID,
+        sourceKind: NoteSourceKind,
+        keeping noteIDs: Set<UUID>
+    ) -> [UUID] {
+        let descriptor = FetchDescriptor<Note>(
+            predicate: #Predicate { $0.notebookDocumentID == documentID }
+        )
+        let candidates = (try? modelContext.fetch(descriptor)) ?? []
+        var removedTaskIDs: [UUID] = []
+        var removed = false
+
+        for note in candidates {
+            guard note.sourceKind == sourceKind,
+                  note.location?.segmentID == segmentID,
+                  !noteIDs.contains(note.id) else { continue }
+            removedTaskIDs.append(contentsOf: (note.tasks ?? []).map(\.id))
+            markDailySummaryContentChanged(for: note.createdAt)
+            modelContext.delete(note)
+            removed = true
+        }
+
+        if removed { save("reconcile derived notes") }
+        return removedTaskIDs
+    }
+
+    /// A title from the first line of recognised text. Titles are display-only:
+    /// nothing in the app identifies a note by its title.
+    static func derivedTitle(from text: String, fallback: String) -> String {
+        let firstLine = text
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !firstLine.isEmpty else { return fallback }
+        let clipped = firstLine.count > 48 ? String(firstLine.prefix(48)) + "…" : firstLine
+        return clipped
+    }
+
+    func noteDescriptor(id: UUID) -> NoteSnapshot? {
+        let descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == id })
+        guard let note = try? modelContext.fetch(descriptor).first else { return nil }
+        return NoteSnapshot(note)
+    }
+
+    func recognisedText(noteID: UUID) -> String? {
+        let descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
+        return (try? modelContext.fetch(descriptor).first)?.recognisedText
+    }
+
+    func noteSnapshots(documentID: UUID) -> [NoteSnapshot] {
+        let descriptor = FetchDescriptor<Note>(
+            predicate: #Predicate { $0.notebookDocumentID == documentID },
+            sortBy: [SortDescriptor(\.createdAt, order: .forward)]
+        )
+        return ((try? modelContext.fetch(descriptor)) ?? []).map(NoteSnapshot.init)
+    }
+
+    // MARK: - Seeding
+    //
+    // Used once, on a first launch, by `SeedData`. Kept in the store rather
+    // than in the seed file so that all writes still go through one actor.
+
+    struct SeedTask: Sendable {
+        let text: String
+        let priority: TaskPriority
+        let isDone: Bool
+        let dueDate: Date?
+    }
+
+    struct SeedEvent: Sendable {
+        let title: String
+        let startDate: Date
+        let durationMinutes: Int
+        let isInCalendar: Bool
+    }
+
+    struct SeedNote: Sendable {
+        let title: String
+        let recognisedText: String
+        let summary: String
+        let location: NotebookLocation
+        let displayPage: Int
+        let createdAt: Date
+        let people: [String]
+        let projects: [String]
+        let topics: [String]
+        let importantPoints: [String]
+        let tasks: [SeedTask]
+        let events: [SeedEvent]
+    }
+
+    /// True when this notebook has never held a note.
+    func isEmptyNotebook(documentID: UUID) -> Bool {
+        var descriptor = FetchDescriptor<Note>(
+            predicate: #Predicate { $0.notebookDocumentID == documentID }
+        )
+        descriptor.fetchLimit = 1
+        return ((try? modelContext.fetch(descriptor)) ?? []).isEmpty
+    }
+
+    /// Grows the notebook so that every index up to and including
+    /// `upToIndex` exists, and returns the whole segment list.
+    ///
+    /// Appending only. Existing segments keep their id, index and ink.
+    @discardableResult
+    func ensureSegments(documentID: UUID, upToIndex: Int) -> [SegmentDescriptor] {
+        guard let document = document(documentID) else { return [] }
+
+        let existing = Set((document.segments ?? []).map(\.index))
+        var created = false
+
+        for index in 0...max(upToIndex, 0) where !existing.contains(index) {
+            modelContext.insert(NotebookSegment(index: index, document: document))
+            created = true
+        }
+        if created {
+            document.updatedAt = .now
+            save("ensure segments up to \(upToIndex)")
+        }
+        return loadSegmentDescriptors(documentID: documentID)
+    }
+
+    /// Inserts seeded notes with their derived items already attached.
+    ///
+    /// `aiStatus` is `.completed` because these notes arrive with a summary:
+    /// marking them `.idle` would make the app re-analyse them on first
+    /// launch, sending traffic nobody asked for.
+    func insertSeedNotes(documentID: UUID, notes: [SeedNote]) {
+        guard let document = document(documentID) else { return }
+
+        for seed in notes {
+            let note = Note(
+                title: seed.title,
+                createdAt: seed.createdAt,
+                updatedAt: seed.createdAt,
+                notebookDocumentID: documentID,
+                location: seed.location,
+                recognisedText: seed.recognisedText,
+                summary: seed.summary,
+                ocrStatus: .completed,
+                aiStatus: .completed,
+                displayPage: seed.displayPage,
+                people: seed.people,
+                projects: seed.projects,
+                topics: seed.topics,
+                importantPoints: seed.importantPoints
+            )
+            note.lastAnalyzedAt = seed.createdAt
+            note.lastAnalyzedTextHash = NoteAnalysis.hash(seed.recognisedText)
+            modelContext.insert(note)
+
+            for task in seed.tasks {
+                let model = NoteTask(
+                    text: task.text,
+                    priority: task.priority,
+                    isDone: task.isDone,
+                    dueDate: task.dueDate,
+                    createdAt: seed.createdAt,
+                    note: note
+                )
+                modelContext.insert(model)
+            }
+
+            for event in seed.events {
+                let model = NoteEvent(
+                    title: event.title,
+                    startDate: event.startDate,
+                    durationMinutes: event.durationMinutes,
+                    isInCalendar: event.isInCalendar,
+                    createdAt: seed.createdAt,
+                    note: note
+                )
+                modelContext.insert(model)
+
+                // A date that is not yet on the calendar is exactly what the
+                // margin glyph and the Home sync card exist to surface.
+                if !event.isInCalendar {
+                    addDetectionIfNeeded(
+                        kind: .event,
+                        title: event.title,
+                        subtitle: event.startDate.formatted(
+                            .dateTime.weekday(.wide).day().month(.wide).hour().minute()
+                        ),
+                        location: seed.location,
+                        noteID: note.id,
+                        relatedEventID: model.id
+                    )
+                }
+            }
+        }
+
+        document.updatedAt = .now
+        save("seed \(notes.count) notes")
+    }
+
+    // MARK: - Intelligence results
+
+    /// Applies an analysis result. Everything here is *derived* data: it is
+    /// written alongside the handwriting and never replaces it.
+    @discardableResult
+    func applyAnalysis(_ result: NoteAnalysis, to noteID: UUID) -> Bool {
+        let descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
+        guard let note = try? modelContext.fetch(descriptor).first else { return false }
+
+        // The response must belong to the exact text revision still stored on
+        // the note. This check and the write happen on one model actor, so an
+        // edit cannot slip between a client-side freshness check and commit.
+        guard NoteAnalysis.hash(note.recognisedText) == result.sourceTextHash else { return false }
+
+        note.summary = result.summary
+        note.people = result.people
+        note.projects = result.projects
+        note.topics = result.topics
+        note.importantPoints = result.importantPoints
+        note.aiStatus = .completed
+        note.lastAnalyzedAt = .now
+        note.lastAnalyzedTextHash = result.sourceTextHash
+        note.updatedAt = .now
+        if let title = result.title, !title.isEmpty { note.title = title }
+
+        // Tasks — matched on text so re-analysis does not duplicate them or
+        // undo user state. Suggestions that disappear from a newer analysis
+        // are removed unless the user has explicitly created/completed them or
+        // confirmed them into Reminders.
+        var incomingTaskIDs = Set<UUID>()
+        for incoming in result.tasks {
+            if let existing = (note.tasks ?? []).first(where: {
+                $0.text.caseInsensitiveCompare(incoming.text) == .orderedSame
+            }) {
+                incomingTaskIDs.insert(existing.id)
+                existing.priority = incoming.priority
+                if !existing.isInReminders { existing.dueDate = incoming.dueDate }
+            } else {
+                let task = NoteTask(
+                    text: incoming.text,
+                    priority: incoming.priority,
+                    dueDate: incoming.dueDate,
+                    note: note
+                )
+                modelContext.insert(task)
+                incomingTaskIDs.insert(task.id)
+            }
+        }
+
+        for task in note.tasks ?? [] {
+            guard !incomingTaskIDs.contains(task.id) else { continue }
+            guard !task.isUserCreated, !task.isInReminders, !task.isDone else { continue }
+            deleteDetections(relatedTaskID: task.id)
+            modelContext.delete(task)
+        }
+
+        // Events are matched by title + start. Unconfirmed suggestions that no
+        // longer exist in the source text are removed; Calendar-confirmed
+        // events are retained because that external action belonged to the
+        // user, not to the analysis cache.
+        var incomingEventIDs = Set<UUID>()
+        for incoming in result.events {
+            if let existing = (note.events ?? []).first(where: {
+                $0.title.caseInsensitiveCompare(incoming.title) == .orderedSame
+                    && abs($0.startDate.timeIntervalSince(incoming.startDate)) < 60
+            }) {
+                incomingEventIDs.insert(existing.id)
+                if !existing.isInCalendar {
+                    existing.durationMinutes = incoming.durationMinutes
+                    existing.isAllDay = incoming.isAllDay
+                    existing.location = incoming.location
+                    existing.notes = incoming.notes
+                }
+            } else {
+                let event = NoteEvent(
+                    title: incoming.title,
+                    startDate: incoming.startDate,
+                    durationMinutes: incoming.durationMinutes,
+                    isAllDay: incoming.isAllDay,
+                    location: incoming.location,
+                    notes: incoming.notes,
+                    note: note
+                )
+                modelContext.insert(event)
+                incomingEventIDs.insert(event.id)
+            }
+        }
+
+        for event in note.events ?? [] {
+            guard !incomingEventIDs.contains(event.id), !event.isInCalendar else { continue }
+            deleteDetections(relatedEventID: event.id)
+            modelContext.delete(event)
+        }
+
+        // Margin glyphs for anything actionable, placed at the note's anchor.
+        if let location = note.location {
+            for task in (note.tasks ?? []) where !task.isDone && !task.isInReminders {
+                addDetectionIfNeeded(
+                    kind: task.dueDate == nil ? .task : .reminder,
+                    title: task.text,
+                    subtitle: task.dueDate.map { "Looks like a task · \(Self.relative($0))" } ?? "Looks like a task",
+                    location: location,
+                    noteID: note.id,
+                    relatedTaskID: task.id
+                )
+            }
+            for event in (note.events ?? []) where !event.isInCalendar {
+                addDetectionIfNeeded(
+                    kind: .event,
+                    title: event.title,
+                    subtitle: "\(Self.long(event.startDate)) · found on this page",
+                    location: location,
+                    noteID: note.id,
+                    relatedEventID: event.id
+                )
+            }
+        }
+
+        save("apply analysis to \(Log.tag(noteID))")
+        return true
+    }
+
+    func markAnalysisFailed(noteID: UUID) {
+        let descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
+        guard let note = try? modelContext.fetch(descriptor).first else { return }
+        note.aiStatus = .failed
+        save("mark analysis failed")
+    }
+
+    /// Compatibility for the frozen Note Detail retry control. Current builds
+    /// no longer restart per-note cloud analysis; this only clears a legacy
+    /// failed state so the obsolete notice does not remain stuck forever.
+    func resetLegacyAnalysisFailure(noteID: UUID) {
+        let descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
+        guard let note = try? modelContext.fetch(descriptor).first else { return }
+        guard note.aiStatus == .failed else { return }
+        note.aiStatus = .idle
+        save("clear legacy analysis failure")
+    }
+
+    func markAnalysisStarted(noteID: UUID) {
+        let descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
+        guard let note = try? modelContext.fetch(descriptor).first else { return }
+        note.aiStatus = .analyzing
+        save("mark analysis started")
+    }
+
+    func markAnalysisQueued(noteID: UUID) {
+        let descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
+        guard let note = try? modelContext.fetch(descriptor).first else { return }
+        note.aiStatus = .queued
+        save("mark analysis queued")
+    }
+
+    /// Whether this note's text has changed since the last successful analysis.
+    /// Prevents asking the backend the same question twice.
+    func needsAnalysis(noteID: UUID) -> Bool {
+        let descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
+        guard let note = try? modelContext.fetch(descriptor).first else { return false }
+        guard !note.recognisedText.isEmpty else { return false }
+        guard let previous = note.lastAnalyzedTextHash else { return true }
+        return previous != NoteAnalysis.hash(note.recognisedText)
+    }
+
+    // MARK: - Daily Summary
+
+    /// Purely local revision tracking. Writing/OCR calls this whenever meaningful
+    /// recognized text changes; it never performs network work.
+    private func markDailySummaryContentChanged(
+        for date: Date,
+        timeZone: TimeZone = .current
+    ) {
+        let key = DailySummary.dateKey(for: date, timeZone: timeZone)
+        let descriptor = FetchDescriptor<DailySummary>(
+            predicate: #Predicate { $0.dateKey == key }
+        )
+
+        let record: DailySummary
+        if let existing = try? modelContext.fetch(descriptor).first {
+            record = existing
+        } else {
+            record = DailySummary(
+                dateStart: DailySummary.startOfDay(for: date, timeZone: timeZone),
+                dateKey: key,
+                timeZoneIdentifier: timeZone.identifier,
+                contentRevision: 0,
+                summaryRevision: 0,
+                state: .pending,
+                isStale: true
+            )
+            modelContext.insert(record)
+        }
+
+        record.contentRevision += 1
+        record.timeZoneIdentifier = timeZone.identifier
+        record.lastContentChangeAt = .now
+        record.isStale = true
+        record.state = record.generatedAt == nil ? .pending : .stale
+    }
+
+    /// Everything the summary coordinator needs to decide whether today is
+    /// worth sending, without reaching a model object across the actor.
+    struct DailySummaryProgress: Sendable {
+        let dateKey: String
+        let state: DailySummaryState
+        let contentRevision: Int
+        let summaryRevision: Int
+        let lastContentChangeAt: Date?
+        let generatedAt: Date?
+        let generationCount: Int
+
+        /// True when the day holds writing that has never been summarised, or
+        /// has changed since the summary that exists.
+        var hasUnsummarisedContent: Bool { contentRevision > summaryRevision }
+    }
+
+    func dailySummaryProgress(for date: Date, timeZone: TimeZone = .current) -> DailySummaryProgress? {
+        let key = DailySummary.dateKey(for: date, timeZone: timeZone)
+        let descriptor = FetchDescriptor<DailySummary>(predicate: #Predicate { $0.dateKey == key })
+        guard let record = try? modelContext.fetch(descriptor).first else { return nil }
+        return DailySummaryProgress(
+            dateKey: record.dateKey,
+            state: record.state,
+            contentRevision: record.contentRevision,
+            summaryRevision: record.summaryRevision,
+            lastContentChangeAt: record.lastContentChangeAt,
+            generatedAt: record.generatedAt,
+            generationCount: record.generationCount
+        )
+    }
+
+    /// Builds ONE deterministic request containing all meaningful notes whose
+    /// latest content belongs to the requested local calendar day. Returns nil
+    /// when there is no content or the exact content hash is already summarized.
+    /// `force` is the reader asking for it themselves. It skips only the
+    /// failure back-off — a person pressing a button is not a retry loop —
+    /// and nothing else: an already-current day still returns nil, because
+    /// asking the model the same question twice is waste, not service.
+    func dailySummaryRequest(
+        for date: Date,
+        timeZone: TimeZone = .current,
+        force: Bool = false
+    ) -> DailySummaryRequest? {
+        let start = DailySummary.startOfDay(for: date, timeZone: timeZone)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        guard let end = calendar.date(byAdding: .day, value: 1, to: start) else { return nil }
+        let key = DailySummary.dateKey(for: start, timeZone: timeZone)
+
+        let descriptor = FetchDescriptor<Note>(
+            predicate: #Predicate { $0.createdAt >= start && $0.createdAt < end },
+            sortBy: [SortDescriptor(\.createdAt, order: .forward)]
+        )
+        let notes = ((try? modelContext.fetch(descriptor)) ?? []).compactMap { note -> DailySummaryRequest.NoteInput? in
+            let text = note.recognisedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            return DailySummaryRequest.NoteInput(
+                noteID: note.id,
+                timestamp: note.createdAt,
+                text: text
+            )
+        }
+
+        guard !notes.isEmpty else {
+            let summaryDescriptor = FetchDescriptor<DailySummary>(
+                predicate: #Predicate { $0.dateKey == key }
+            )
+            if let existing = try? modelContext.fetch(summaryDescriptor).first {
+                modelContext.delete(existing)
+                save("remove empty Daily Summary")
+            }
+            return nil
+        }
+
+        let summaryDescriptor = FetchDescriptor<DailySummary>(
+            predicate: #Predicate { $0.dateKey == key }
+        )
+        let record: DailySummary
+        if let existing = try? modelContext.fetch(summaryDescriptor).first {
+            record = existing
+        } else {
+            record = DailySummary(
+                dateStart: start,
+                dateKey: key,
+                timeZoneIdentifier: timeZone.identifier,
+                contentRevision: 1
+            )
+            modelContext.insert(record)
+        }
+
+        if record.contentRevision <= 0 { record.contentRevision = 1 }
+        record.dateStart = start
+        record.timeZoneIdentifier = timeZone.identifier
+
+        // A failed cloud refresh is retried only at a later opportunity. This
+        // prevents foreground/network churn from becoming an implicit retry
+        // loop while still allowing the notebook itself to remain fully usable.
+        if !force, record.state == .failed, let failedAt = record.lastFailureAt {
+            let exponent = min(max(record.retryCount - 1, 0), 4)
+            let retryDelay = min(6 * 60 * 60, 15 * 60 * (1 << exponent))
+            if Date.now.timeIntervalSince(failedAt) < TimeInterval(retryDelay) {
+                return nil
+            }
+        }
+
+        var request = DailySummaryRequest(
+            date: key,
+            timeZone: timeZone,
+            contentRevision: record.contentRevision,
+            notes: notes
+        )
+
+        if let previousHash = record.sourceContentHash,
+           previousHash != request.contentHash,
+           record.contentRevision <= record.summaryRevision {
+            record.contentRevision = record.summaryRevision + 1
+            request = DailySummaryRequest(
+                date: key,
+                timeZone: timeZone,
+                contentRevision: record.contentRevision,
+                notes: notes
+            )
+        }
+
+        if record.sourceContentHash == request.contentHash,
+           record.generatedAt != nil,
+           !(record.summary ?? "").isEmpty {
+            record.summaryRevision = record.contentRevision
+            record.state = .current
+            record.isStale = false
+            record.retryCount = 0
+            save("Daily Summary already current")
+            return nil
+        }
+
+        record.isStale = true
+        if record.state != .generating {
+            record.state = record.generatedAt == nil ? .pending : .stale
+        }
+        save("prepare Daily Summary")
+        return request
+    }
+
+    /// What comes back when the reader asks for today's summary themselves.
+    ///
+    /// `dailySummaryRequest` returns nil for two completely different reasons
+    /// — nothing written, or nothing changed — and a button has to be able to
+    /// say which. The scheduled path does not care, so it keeps using the
+    /// simpler call.
+    enum DailySummaryDemand: Sendable {
+        case ready(DailySummaryRequest)
+        case alreadyCurrent
+        case nothingWritten
+    }
+
+    func dailySummaryDemand(
+        for date: Date,
+        timeZone: TimeZone = .current
+    ) -> DailySummaryDemand {
+        if let request = dailySummaryRequest(for: date, timeZone: timeZone, force: true) {
+            return .ready(request)
+        }
+        return hasSummarisableNotes(on: date, timeZone: timeZone) ? .alreadyCurrent : .nothingWritten
+    }
+
+    /// Whether the day holds any writing worth summarising at all.
+    private func hasSummarisableNotes(on date: Date, timeZone: TimeZone) -> Bool {
+        let start = DailySummary.startOfDay(for: date, timeZone: timeZone)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        guard let end = calendar.date(byAdding: .day, value: 1, to: start) else { return false }
+        let descriptor = FetchDescriptor<Note>(
+            predicate: #Predicate { $0.createdAt >= start && $0.createdAt < end }
+        )
+        let notes = (try? modelContext.fetch(descriptor)) ?? []
+        return notes.contains {
+            !$0.recognisedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    func markDailySummaryGenerating(_ request: DailySummaryRequest) {
+        let key = request.date
+        let descriptor = FetchDescriptor<DailySummary>(
+            predicate: #Predicate { $0.dateKey == key }
+        )
+        guard let record = try? modelContext.fetch(descriptor).first else { return }
+        record.state = .generating
+        record.isStale = true
+        record.generationCount += 1
+        save("mark Daily Summary generating")
+    }
+
+    func markDailySummaryFailed(_ request: DailySummaryRequest) {
+        let key = request.date
+        let descriptor = FetchDescriptor<DailySummary>(
+            predicate: #Predicate { $0.dateKey == key }
+        )
+        guard let record = try? modelContext.fetch(descriptor).first else { return }
+        record.state = .failed
+        record.isStale = true
+        record.lastFailureAt = .now
+        record.retryCount += 1
+        save("mark Daily Summary failed")
+    }
+
+    /// Commits a successful response only when it still belongs to the exact
+    /// local content hash. A note edited in flight makes the response stale and
+    /// leaves the previous valid summary untouched.
+    @discardableResult
+    func applyDailySummary(
+        _ result: DailySummaryResult,
+        timeZone: TimeZone = .current
+    ) -> Bool {
+        let key = result.date
+        let summaryDescriptor = FetchDescriptor<DailySummary>(
+            predicate: #Predicate { $0.dateKey == key }
+        )
+        guard let record = try? modelContext.fetch(summaryDescriptor).first else { return false }
+
+        guard let current = dailySummaryRequest(for: record.dateStart, timeZone: timeZone) else {
+            // If `dailySummaryRequest` returned nil because content is already
+            // current, no write is necessary. Otherwise there is no source day.
+            return record.sourceContentHash == result.sourceContentHash
+        }
+        guard current.contentHash == result.sourceContentHash else {
+            record.state = record.generatedAt == nil ? .pending : .stale
+            record.isStale = true
+            save("discard stale Daily Summary response")
+            return false
+        }
+
+        record.summary = result.summary
+        record.keyPoints = result.keyPoints
+        record.tasks = result.tasks
+        record.events = result.events
+        record.people = result.people
+        record.projects = result.projects
+        record.topics = result.topics
+        record.importantPoints = result.importantPoints
+        record.reflection = result.reflection
+        record.sourceContentHash = result.sourceContentHash
+        record.summaryRevision = record.contentRevision
+        record.generatedAt = .now
+        record.lastFailureAt = nil
+        record.retryCount = 0
+        record.state = .current
+        record.isStale = false
+
+        applyDailySummaryActionItems(result)
+        save("apply Daily Summary")
+        return true
+    }
+
+    /// Keeps existing Tasks/Dates UI working without returning to per-note AI:
+    /// tasks/events extracted by the single Daily Summary operation are attached
+    /// to their source note when Gemini supplies a valid source_note_id.
+    private func applyDailySummaryActionItems(_ result: DailySummaryResult) {
+        let allNotes = (try? modelContext.fetch(FetchDescriptor<Note>())) ?? []
+        let notesByID = Dictionary(uniqueKeysWithValues: allNotes.map { ($0.id, $0) })
+
+        var incomingTaskKeys = Set<String>()
+        for task in result.tasks {
+            guard let sourceID = task.sourceNoteID,
+                  result.sourceNoteIDs.contains(sourceID),
+                  let note = notesByID[sourceID] else { continue }
+            let key = "\(sourceID.uuidString):\(task.text.lowercased())"
+            incomingTaskKeys.insert(key)
+
+            let model: NoteTask
+            if let existing = (note.tasks ?? []).first(where: {
+                $0.text.caseInsensitiveCompare(task.text) == .orderedSame
+            }) {
+                model = existing
+                model.priority = task.priority
+                if !model.isInReminders { model.dueDate = task.dueDate }
+            } else {
+                model = NoteTask(
+                    text: task.text,
+                    priority: task.priority,
+                    dueDate: task.dueDate,
+                    note: note
+                )
+                modelContext.insert(model)
+            }
+
+            if let location = note.location, !model.isDone, !model.isInReminders {
+                addDetectionIfNeeded(
+                    kind: task.dueDate == nil ? .task : .reminder,
+                    title: task.text,
+                    subtitle: task.dueDate.map { "Looks like a task · \(Self.relative($0))" } ?? "Looks like a task",
+                    location: location,
+                    noteID: note.id,
+                    relatedTaskID: model.id
+                )
+            }
+        }
+
+        for sourceID in result.sourceNoteIDs {
+            guard let note = notesByID[sourceID] else { continue }
+            for task in note.tasks ?? [] {
+                let key = "\(sourceID.uuidString):\(task.text.lowercased())"
+                guard !incomingTaskKeys.contains(key),
+                      !task.isLocallyExtracted,
+                      !task.isUserCreated,
+                      !task.isInReminders,
+                      !task.isDone else { continue }
+                deleteDetections(relatedTaskID: task.id)
+                modelContext.delete(task)
+            }
+        }
+
+        var incomingEventKeys = Set<String>()
+        for event in result.events {
+            guard let sourceID = event.sourceNoteID,
+                  result.sourceNoteIDs.contains(sourceID),
+                  let note = notesByID[sourceID] else { continue }
+            let minute = Int(event.startDate.timeIntervalSince1970 / 60)
+            let key = "\(sourceID.uuidString):\(event.title.lowercased()):\(minute)"
+            incomingEventKeys.insert(key)
+
+            let model: NoteEvent
+            if let existing = (note.events ?? []).first(where: {
+                $0.title.caseInsensitiveCompare(event.title) == .orderedSame
+                    && abs($0.startDate.timeIntervalSince(event.startDate)) < 60
+            }) {
+                model = existing
+                if !model.isInCalendar {
+                    model.durationMinutes = event.durationMinutes
+                    model.isAllDay = event.isAllDay
+                    model.location = event.location
+                    model.notes = event.notes
+                }
+            } else {
+                model = NoteEvent(
+                    title: event.title,
+                    startDate: event.startDate,
+                    durationMinutes: event.durationMinutes,
+                    isAllDay: event.isAllDay,
+                    location: event.location,
+                    notes: event.notes,
+                    note: note
+                )
+                modelContext.insert(model)
+            }
+
+            if let location = note.location, !model.isInCalendar {
+                addDetectionIfNeeded(
+                    kind: .event,
+                    title: model.title,
+                    subtitle: "\(Self.long(model.startDate)) · found on this page",
+                    location: location,
+                    noteID: note.id,
+                    relatedEventID: model.id
+                )
+            }
+        }
+
+        for sourceID in result.sourceNoteIDs {
+            guard let note = notesByID[sourceID] else { continue }
+            for event in note.events ?? [] {
+                let minute = Int(event.startDate.timeIntervalSince1970 / 60)
+                let key = "\(sourceID.uuidString):\(event.title.lowercased()):\(minute)"
+                guard !incomingEventKeys.contains(key),
+                      !event.isLocallyExtracted,
+                      !event.isInCalendar else { continue }
+                deleteDetections(relatedEventID: event.id)
+                modelContext.delete(event)
+            }
+        }
+    }
+
+
+    // MARK: - Local extraction
+
+    /// Applies Memora's own on-device reading of one note's text.
+    ///
+    /// This is the pass that makes the notebook useful the moment something is
+    /// written rather than at the end of the day: it runs on the recognition
+    /// pass, needs no network, and it is the only reason a line the reader
+    /// wrote a second ago can already be in Today's Tasks and in the "not on
+    /// your calendar yet" card.
+    ///
+    /// Everything here is derived from the note's current text and recomputed
+    /// on every pass, so it is idempotent by construction:
+    ///
+    ///   * an item whose text still appears is updated, never duplicated
+    ///   * an item the writing no longer names is withdrawn — unless the user
+    ///     has taken it somewhere of their own (done, Reminders, Calendar, or
+    ///     deliberately kept as a task), because that action was theirs
+    ///   * items that came from the Daily Summary are left completely alone
+    ///
+    /// The margin glyph is per *line*, not per item: a line that is both
+    /// something to do and something at a time gets the event glyph, whose
+    /// sheet already offers "Add as a task", instead of two chips stacked on
+    /// the same ruled line.
+    @discardableResult
+    func applyLocalExtraction(_ extraction: NoteItemExtractor.Result, to noteID: UUID) -> Bool {
+        let descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
+        guard let note = try? modelContext.fetch(descriptor).first else { return false }
+        let location = note.location
+
+        // MARK: Tasks
+
+        var keptTaskIDs: Set<UUID> = []
+        for incoming in extraction.tasks {
+            let model: NoteTask
+            if let existing = (note.tasks ?? []).first(where: {
+                $0.text.caseInsensitiveCompare(incoming.text) == .orderedSame
+            }) {
+                model = existing
+                model.priority = incoming.priority
+                // A due date the user has already turned into a reminder is
+                // theirs; re-reading the same sentence must not move it.
+                if !model.isInReminders { model.dueDate = incoming.dueDate }
+            } else {
+                model = NoteTask(
+                    text: incoming.text,
+                    priority: incoming.priority,
+                    dueDate: incoming.dueDate,
+                    isLocallyExtracted: true,
+                    note: note
+                )
+                modelContext.insert(model)
+            }
+            // The note's own text still says this, whoever first created it.
+            model.isLocallyExtracted = true
+            keptTaskIDs.insert(model.id)
+
+            if let location, !incoming.mirrorsEvent, !model.isDone, !model.isInReminders {
+                addDetectionIfNeeded(
+                    kind: incoming.dueDate == nil ? .task : .reminder,
+                    title: model.text,
+                    subtitle: model.dueDate.map { "Looks like a task · \(Self.relative($0))" }
+                        ?? "Looks like a task",
+                    location: location,
+                    noteID: note.id,
+                    relatedTaskID: model.id
+                )
+            }
+        }
+
+        for task in note.tasks ?? [] {
+            guard !keptTaskIDs.contains(task.id) else { continue }
+            guard task.isLocallyExtracted,
+                  !task.isUserCreated,
+                  !task.isInReminders,
+                  !task.isDone else { continue }
+            deleteDetections(relatedTaskID: task.id)
+            modelContext.delete(task)
+        }
+
+        // MARK: Events
+
+        var keptEventIDs: Set<UUID> = []
+        for incoming in extraction.events {
+            let model: NoteEvent
+            if let existing = (note.events ?? []).first(where: {
+                $0.title.caseInsensitiveCompare(incoming.title) == .orderedSame
+                    && abs($0.startDate.timeIntervalSince(incoming.startDate)) < 60
+            }) {
+                model = existing
+                if !model.isInCalendar {
+                    model.durationMinutes = incoming.durationMinutes
+                    model.isAllDay = incoming.isAllDay
+                }
+            } else {
+                model = NoteEvent(
+                    title: incoming.title,
+                    startDate: incoming.startDate,
+                    durationMinutes: incoming.durationMinutes,
+                    isAllDay: incoming.isAllDay,
+                    isLocallyExtracted: true,
+                    note: note
+                )
+                modelContext.insert(model)
+            }
+            model.isLocallyExtracted = true
+            keptEventIDs.insert(model.id)
+
+            if let location, !model.isInCalendar {
+                addDetectionIfNeeded(
+                    kind: .event,
+                    title: model.title,
+                    subtitle: "\(Self.long(model.startDate)) · found on this page",
+                    location: location,
+                    noteID: note.id,
+                    relatedEventID: model.id
+                )
+            }
+        }
+
+        for event in note.events ?? [] {
+            guard !keptEventIDs.contains(event.id) else { continue }
+            guard event.isLocallyExtracted, !event.isInCalendar else { continue }
+            deleteDetections(relatedEventID: event.id)
+            modelContext.delete(event)
+        }
+
+        // Derived items are not the reader's writing, so this deliberately
+        // does not touch `updatedAt`: reading a line must never reorder
+        // Recent Notes.
+        note.lastExtractedTextHash = NoteAnalysis.hash(note.recognisedText)
+
+        guard modelContext.hasChanges else { return true }
+        return save("apply local extraction to \(Log.tag(noteID))")
+    }
+
+    /// Notes whose current text has never been read by the on-device
+    /// extractor — a notebook written by an earlier build, or seeded.
+    ///
+    /// The hash is the honest test. Re-reading everything on every launch
+    /// would be both wasteful and a way to resurrect suggestions the reader
+    /// has already dismissed, so each revision of a note's text is read once.
+    func notesAwaitingLocalExtraction(documentID: UUID, limit: Int = 200) -> [NoteSnapshot] {
+        var descriptor = FetchDescriptor<Note>(
+            predicate: #Predicate { $0.notebookDocumentID == documentID },
+            sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]
+        )
+        descriptor.fetchLimit = limit
+        let notes = (try? modelContext.fetch(descriptor)) ?? []
+        return notes
+            .filter { note in
+                guard !note.recognisedText
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty
+                else { return false }
+                return note.lastExtractedTextHash != NoteAnalysis.hash(note.recognisedText)
+            }
+            .map(NoteSnapshot.init)
+    }
+
+    // MARK: - Detections
+
+    /// Creates a local Memora task from a contextual detection without
+    /// touching Reminders. Idempotent by note + case-insensitive text.
+    func addTaskFromDetection(noteID: UUID, text: String, dueDate: Date? = nil) -> UUID? {
+        let noteDescriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
+        guard let note = try? modelContext.fetch(noteDescriptor).first else { return nil }
+        if let existing = (note.tasks ?? []).first(where: {
+            $0.text.caseInsensitiveCompare(text) == .orderedSame
+        }) {
+            return existing.id
+        }
+        let task = NoteTask(text: text, dueDate: dueDate, isUserCreated: true, note: note)
+        modelContext.insert(task)
+        note.updatedAt = .now
+        save("create task from detection")
+        return task.id
+    }
+
+    /// Marks a region that holds writing Memora could not read.
+    ///
+    /// The alternative is what the reader actually hit: unreadable strokes
+    /// become confident nonsense, the nonsense reaches search and the day's
+    /// summary, and nothing on the page admits it happened. The contextual
+    /// glyph for this — "Not recognised" — has been in the design all along
+    /// with nothing creating it.
+    func markRegionUnrecognised(noteID: UUID, location: NotebookLocation) {
+        addDetectionIfNeeded(
+            kind: .unrecognised,
+            title: "Not recognised",
+            subtitle: "Memora couldn't read this writing.",
+            location: location,
+            noteID: noteID
+        )
+        save("mark region unrecognised")
+    }
+
+    /// Withdraws that admission once the same place reads cleanly — the reader
+    /// went over it again, or recognition simply did better on a second pass.
+    func clearUnrecognisedMark(noteID: UUID) {
+        let descriptor = FetchDescriptor<MarginDetection>(
+            predicate: #Predicate { $0.noteID == noteID }
+        )
+        let detections = (try? modelContext.fetch(descriptor)) ?? []
+        var removed = false
+        for detection in detections where detection.kind == .unrecognised {
+            modelContext.delete(detection)
+            removed = true
+        }
+        if removed { save("clear unrecognised mark") }
+    }
+
+    private func addDetectionIfNeeded(
+        kind: DetectionKind,
+        title: String,
+        subtitle: String,
+        location: NotebookLocation,
+        noteID: UUID,
+        relatedEventID: UUID? = nil,
+        relatedTaskID: UUID? = nil
+    ) {
+        let descriptor = FetchDescriptor<MarginDetection>(
+            predicate: #Predicate { $0.noteID == noteID }
+        )
+        let existing = (try? modelContext.fetch(descriptor)) ?? []
+        let duplicate = existing.first { item in
+            if let relatedTaskID, item.relatedTaskID == relatedTaskID { return true }
+            if let relatedEventID, item.relatedEventID == relatedEventID { return true }
+            return item.kind == kind && item.title.caseInsensitiveCompare(title) == .orderedSame
+        }
+        if let duplicate {
+            // Keep unresolved contextual UI in sync with revised dates/text. A
+            // resolved suggestion stays resolved; re-analysis must not nag.
+            if !duplicate.isResolved {
+                duplicate.kind = kind
+                duplicate.title = title
+                duplicate.subtitle = subtitle
+                duplicate.location = location
+                duplicate.relatedTaskID = relatedTaskID
+                duplicate.relatedEventID = relatedEventID
+            }
+            return
+        }
+        let detection = MarginDetection(
+            kind: kind,
+            title: title,
+            subtitle: subtitle,
+            location: location,
+            noteID: noteID,
+            relatedEventID: relatedEventID,
+            relatedTaskID: relatedTaskID
+        )
+        modelContext.insert(detection)
+    }
+
+    private func deleteDetections(relatedTaskID: UUID) {
+        let descriptor = FetchDescriptor<MarginDetection>()
+        for detection in (try? modelContext.fetch(descriptor)) ?? []
+            where detection.relatedTaskID == relatedTaskID {
+            modelContext.delete(detection)
+        }
+    }
+
+    private func deleteDetections(relatedEventID: UUID) {
+        let descriptor = FetchDescriptor<MarginDetection>()
+        for detection in (try? modelContext.fetch(descriptor)) ?? []
+            where detection.relatedEventID == relatedEventID {
+            modelContext.delete(detection)
+        }
+    }
+
+    func loadUnresolvedDetections(documentID: UUID) -> [DetectionDescriptor] {
+        let descriptor = FetchDescriptor<MarginDetection>(
+            predicate: #Predicate { $0.isResolved == false },
+            sortBy: [SortDescriptor(\.createdAt, order: .forward)]
+        )
+        let detections = (try? modelContext.fetch(descriptor)) ?? []
+        return detections
+            .filter { $0.location?.documentID == documentID }
+            .map {
+                DetectionDescriptor(
+                    id: $0.id,
+                    kind: $0.kind,
+                    title: $0.title,
+                    subtitle: $0.subtitle,
+                    location: $0.location,
+                    noteID: $0.noteID,
+                    relatedEventID: $0.relatedEventID,
+                    relatedTaskID: $0.relatedTaskID
+                )
+            }
+    }
+
+    /// Deletes one derived note, everything hanging off it, and its glyphs.
+    ///
+    /// This is only the *record*. Erasing the writing the note was derived
+    /// from belongs to the notebook engine, which owns the live ink — see
+    /// `NotebookEngine.deleteNote(_:)`. Splitting it that way is what stops a
+    /// delete from racing an autosave and coming back.
+    ///
+    /// Returns the ids of tasks that went with it, so any scheduled
+    /// notifications can be cancelled.
+    @discardableResult
+    func deleteNote(id: UUID) -> [UUID] {
+        let descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == id })
+        guard let note = try? modelContext.fetch(descriptor).first else { return [] }
+
+        let taskIDs = (note.tasks ?? []).map(\.id)
+
+        let detections = (try? modelContext.fetch(FetchDescriptor<MarginDetection>())) ?? []
+        for detection in detections where detection.noteID == id {
+            modelContext.delete(detection)
+        }
+
+        markDailySummaryContentChanged(for: note.createdAt)
+        modelContext.delete(note)
+        save("delete note \(Log.tag(id))")
+        return taskIDs
+    }
+
+    func resolveDetection(id: UUID) {
+        let descriptor = FetchDescriptor<MarginDetection>(predicate: #Predicate { $0.id == id })
+        guard let detection = try? modelContext.fetch(descriptor).first else { return }
+        detection.isResolved = true
+        save("resolve detection")
+    }
+
+    // MARK: - Saving
+
+    @discardableResult
+    private func save(_ reason: String) -> Bool {
+        guard modelContext.hasChanges else { return true }
+        do {
+            try modelContext.save()
+            return true
+        } catch {
+            // A failed save must never take handwriting with it. Callers on
+            // the ink path use this acknowledgement to keep the live drawing
+            // dirty and schedule another autosave attempt.
+            Log.error(Log.store, "save failed (\(reason)): \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    // MARK: - Formatting helpers
+
+    private static func relative(_ date: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        return formatter.localizedString(for: date, relativeTo: .now)
+    }
+
+    private static func long(_ date: Date) -> String {
+        date.formatted(.dateTime.weekday(.wide).day().month(.wide).hour().minute())
+    }
+}
+
+// MARK: - Snapshot
+
+/// An immutable, Sendable copy of a note, for crossing actor boundaries.
+struct NoteSnapshot: Sendable, Identifiable, Hashable {
+    let id: UUID
+    let title: String
+    let recognisedText: String
+    let summary: String?
+    let location: NotebookLocation?
+    let updatedAt: Date
+    /// Whether this note was derived from ink or from the keyboard. Deleting a
+    /// note has to erase the right kind of writing.
+    let sourceKind: NoteSourceKind
+
+    init(_ note: Note) {
+        self.id = note.id
+        self.title = note.title
+        self.recognisedText = note.recognisedText
+        self.summary = note.summary
+        self.location = note.location
+        self.updatedAt = note.updatedAt
+        self.sourceKind = note.sourceKind
+    }
+}

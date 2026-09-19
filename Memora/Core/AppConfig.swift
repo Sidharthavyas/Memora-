@@ -1,0 +1,164 @@
+//
+//  AppConfig.swift
+//  Memora
+//
+//  Build configuration. Development / Staging / Production.
+//
+//  The iOS app knows exactly one thing about intelligence: the URL of the
+//  Memora backend. It does not know which model is behind it, which provider,
+//  or that a provider exists at all. Changing the model is a backend
+//  environment change — see README, "Switching the AI model".
+//
+//  Nothing secret lives here. There is no API key in this app, in its
+//  Info.plist, in its asset catalogue or in its build settings.
+//
+
+import Foundation
+
+enum AppEnvironmentKind: String, Sendable {
+    case development
+    case staging
+    case production
+}
+
+struct AppConfig: Sendable {
+
+    let environment: AppEnvironmentKind
+    let apiBaseURL: URL
+    let logLevel: LogLevel
+    /// Debug affordances (seed data controls, location debugging) are compiled
+    /// out of release builds entirely.
+    let showsDebugTools: Bool
+    /// Request timeout for intelligence calls. Writing never waits on this.
+    let aiRequestTimeout: TimeInterval
+
+    static let current: AppConfig = .resolve()
+
+    // MARK: Resolution
+    //
+    // Priority order:
+    //   1. UserDefaults override  (developer setting, debug builds only)
+    //   2. Info.plist key         (set per-configuration by the .xcconfig files)
+    //   3. Compiled-in default    (so a fresh clone runs with no setup)
+
+    private static func resolve() -> AppConfig {
+        #if DEBUG
+        let kind = AppEnvironmentKind(
+            rawValue: infoString("MemoraEnvironment") ?? ""
+        ) ?? .development
+        #else
+        let kind = AppEnvironmentKind(
+            rawValue: infoString("MemoraEnvironment") ?? ""
+        ) ?? .production
+        #endif
+
+        let urlString = overrideBaseURL()
+            ?? infoString("MemoraAPIBaseURL")
+            ?? defaultBaseURL(for: kind)
+
+        let url = URL(string: urlString) ?? URL(string: defaultBaseURL(for: kind))!
+
+        switch kind {
+        // A whole day summarised by a thinking model measures 15-40 seconds
+        // end to end. The old 30/25s ceilings cut the connection while the
+        // Worker was still answering, which read as "it didn't come back"
+        // even on a successful generation. Nothing waits on this: writing
+        // never blocks, and the summary arrives when it arrives.
+        case .development:
+            return AppConfig(
+                environment: .development,
+                apiBaseURL: url,
+                logLevel: .debug,
+                showsDebugTools: true,
+                aiRequestTimeout: 75
+            )
+        case .staging:
+            return AppConfig(
+                environment: .staging,
+                apiBaseURL: url,
+                logLevel: .info,
+                showsDebugTools: true,
+                aiRequestTimeout: 60
+            )
+        case .production:
+            return AppConfig(
+                environment: .production,
+                apiBaseURL: url,
+                logLevel: .error,
+                showsDebugTools: false,
+                aiRequestTimeout: 20
+            )
+        }
+    }
+
+    private static func defaultBaseURL(for kind: AppEnvironmentKind) -> String {
+        switch kind {
+        case .development:
+            // The simulator reaches the host Mac on localhost. On a physical
+            // iPad, set MemoraAPIBaseURL to the Mac's LAN address — see README.
+            return "http://127.0.0.1:8787"
+        case .staging:
+            return "https://staging.api.memora.example"
+        case .production:
+            return "https://api.memora.example"
+        }
+    }
+
+    private static func infoString(_ key: String) -> String? {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String,
+              !value.isEmpty,
+              !value.hasPrefix("$(")     // unresolved build setting
+        else { return nil }
+        return value
+    }
+
+    private static func overrideBaseURL() -> String? {
+        #if DEBUG
+        guard let value = UserDefaults.standard.string(forKey: Keys.baseURLOverride),
+              !value.isEmpty else { return nil }
+        return value
+        #else
+        return nil
+        #endif
+    }
+
+    enum Keys {
+        static let baseURLOverride = "memora.debug.apiBaseURL"
+    }
+}
+
+extension AppConfig {
+    /// Release builds intentionally ship with reserved `.example` endpoints
+    /// until the deployment operator supplies the real HTTPS backend URL.
+    /// Treating those placeholders as unavailable prevents a skipped release
+    /// preflight from turning into requests to an assumed host.
+    var isBackendConfigured: Bool {
+        guard let host = apiBaseURL.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        return host != "example" && !host.hasSuffix(".example")
+    }
+
+    /// Versioned intelligence endpoint. The version lives in the path so the
+    /// backend can evolve the schema without breaking shipped apps.
+    var dailySummaryURL: URL {
+        apiBaseURL.appendingPathComponent("api/v1/ai/daily-summary")
+    }
+
+    var healthURL: URL {
+        apiBaseURL.appendingPathComponent("api/v1/health")
+    }
+
+    /// Where Home's weather reading comes from in this build.
+    ///
+    /// WeatherKit needs a capability on a paid Apple Developer account plus the
+    /// `com.apple.developer.weatherkit` entitlement, and returns nothing until
+    /// both are provisioned. Release builds show the real reading or none at
+    /// all; development and staging fall back to sample data so the row can be
+    /// designed and reviewed before that provisioning happens.
+    var weatherProvider: WeatherProvider {
+        showsDebugTools
+            ? DevelopmentWeatherProvider(live: WeatherKitProvider())
+            : WeatherKitProvider()
+    }
+}

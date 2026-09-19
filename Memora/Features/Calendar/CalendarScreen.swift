@@ -1,0 +1,348 @@
+//
+//  CalendarScreen.swift
+//  Memora
+//
+//  The month, with the dates the notebook found.
+//
+//  Two kinds of dot appear under a day: filled blue for something already on
+//  the user's Apple Calendar, hollow for something Memora read in the
+//  handwriting but has *not* added. The distinction is the whole point — the
+//  app never quietly writes to a calendar.
+//
+//  Grid, transcribed: week starts Monday, 7 columns, day cells 1:1 with an
+//  11pt radius, today filled with the accent, dots 5pt at the bottom.
+//
+
+import SwiftUI
+import SwiftData
+
+struct CalendarScreen: View {
+
+    @Environment(\.tokens) private var tokens
+    @Environment(\.memoraAppearance) private var appearance
+    @Environment(\.navigator) private var navigator
+    @Environment(\.calendarService) private var calendarService
+    @Environment(\.toastCenter) private var toast
+
+    @Query(sort: \NoteEvent.startDate) private var events: [NoteEvent]
+
+    @State private var monthAnchor: Date = Calendar.memora.startOfMonth(for: .now)
+    @State private var selectedDay: Date?
+    @State private var calendarDraft: CalendarEventDraft?
+
+    private var calendar: Calendar { .memora }
+
+    var body: some View {
+        MemoraPage {
+            Eyebrow("Calendar").padding(.bottom, 12)
+
+            // The month name and the controls that change it are one cluster,
+            // left-aligned together. Pushed apart by a Spacer they read as two
+            // unrelated things — on a wide iPad the arrows ended up a hand's
+            // width away from the month they belong to, which is why moving
+            // through the year did not feel like an offered action at all.
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                Text(monthAnchor.formatted(.dateTime.month(.wide).year()))
+                    .memoraTitle()
+                    .foregroundStyle(tokens.ink)
+                    .contentTransition(.numericText())
+
+                monthStepper
+
+                if !isShowingCurrentMonth {
+                    todayButton
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            Text("Dates Memora read in your handwriting, alongside what's already on your calendar.")
+                .font(MemoraFont.callout)
+                .foregroundStyle(tokens.ink2)
+                .measure(46)
+                .padding(.top, 10)
+
+            monthGrid
+                .padding(.top, 34)
+                .frame(maxWidth: 620)
+                // Dragging the month is the gesture people try first on a
+                // calendar. The arrows stay for pointers and VoiceOver.
+                .gesture(
+                    DragGesture(minimumDistance: 24)
+                        .onEnded { value in
+                            guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                            step(value.translation.width < 0 ? 1 : -1)
+                        }
+                )
+
+            legend.padding(.top, 20)
+
+            dayDetail.padding(.top, 40)
+        }
+        .sheet(item: $calendarDraft) { draft in
+            CalendarConfirmationSheet(draft: draft) { savedDraft, identifier in
+                applyCalendarSave(savedDraft, identifier: identifier)
+            }
+        }
+    }
+
+    // MARK: Stepper
+
+    private var monthStepper: some View {
+        HStack(spacing: 4) {
+            Button { step(-1) } label: {
+                Glyph(.back, size: 16).foregroundStyle(tokens.ink2).frame(width: 38, height: 38)
+            }
+            .buttonStyle(ToolButtonStyle())
+            .accessibilityLabel("Previous month")
+            .help("Previous month")
+
+            Button { step(1) } label: {
+                Glyph(.chevron, size: 16).foregroundStyle(tokens.ink2).frame(width: 38, height: 38)
+            }
+            .buttonStyle(ToolButtonStyle())
+            .accessibilityLabel("Next month")
+            .help("Next month")
+        }
+        .padding(3)
+        .glassSurface(.g2, cornerRadius: 16, interactive: true)
+        // A pointer or a keyboard should move through months too — on a Mac
+        // there is no thumb to swipe with.
+        .onKeyPress(.leftArrow) { step(-1); return .handled }
+        .onKeyPress(.rightArrow) { step(1); return .handled }
+    }
+
+    /// Only present when it has somewhere to go. A permanently visible
+    /// "Today" on the current month is a control that does nothing.
+    private var todayButton: some View {
+        Button {
+            withAnimation(MemoraMotion.transition(appearance)) {
+                monthAnchor = calendar.startOfMonth(for: .now)
+                selectedDay = nil
+            }
+            Haptics.shared.selectionChanged()
+        } label: {
+            Text("Today")
+                .font(MemoraFont.foot)
+                .fontWeight(.medium)
+                .foregroundStyle(tokens.blue)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .glassCapsule(.g1, interactive: true)
+        }
+        .buttonStyle(ToolButtonStyle())
+        .accessibilityLabel("Back to this month")
+        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+    }
+
+    private var isShowingCurrentMonth: Bool {
+        calendar.isDate(monthAnchor, equalTo: .now, toGranularity: .month)
+    }
+
+    private func step(_ months: Int) {
+        guard let next = calendar.date(byAdding: .month, value: months, to: monthAnchor) else { return }
+        withAnimation(MemoraMotion.transition(appearance)) {
+            monthAnchor = calendar.startOfMonth(for: next)
+            selectedDay = nil
+        }
+    }
+
+    // MARK: Grid
+
+    private var monthGrid: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 6) {
+                ForEach(calendar.mondayFirstWeekdaySymbols, id: \.self) { symbol in
+                    Text(symbol)
+                        .font(MemoraFont.caption2)
+                        .fontWeight(.semibold)
+                        .tracking(0.5)
+                        .foregroundStyle(tokens.ink3)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 7), spacing: 6) {
+                ForEach(Array(gridDays.enumerated()), id: \.offset) { _, day in
+                    if let day {
+                        dayCell(day)
+                    } else {
+                        Color.clear.aspectRatio(1, contentMode: .fit)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .glassSurface(.text, cornerRadius: 22)
+    }
+
+    /// The month laid out from Monday, with leading blanks.
+    private var gridDays: [Date?] {
+        let range = calendar.range(of: .day, in: .month, for: monthAnchor) ?? 1..<29
+        let firstWeekday = calendar.component(.weekday, from: monthAnchor)
+        // Convert Sunday-first (1...7) to Monday-first (0...6).
+        let leading = (firstWeekday + 5) % 7
+        var days: [Date?] = Array(repeating: nil, count: leading)
+        for offset in range {
+            days.append(calendar.date(byAdding: .day, value: offset - 1, to: monthAnchor))
+        }
+        return days
+    }
+
+    private func dayCell(_ day: Date) -> some View {
+        let isToday = calendar.isDateInToday(day)
+        let isSelected = selectedDay.map { calendar.isDate($0, inSameDayAs: day) } ?? false
+        let dayEvents = events(on: day)
+        let hasCalendar = dayEvents.contains { $0.isInCalendar }
+        let hasPending = dayEvents.contains { !$0.isInCalendar }
+
+        return Button {
+            selectedDay = isSelected ? nil : day
+            Haptics.shared.selectionChanged()
+        } label: {
+            VStack(spacing: 4) {
+                Text("\(calendar.component(.day, from: day))")
+                    .font(MemoraFont.callout)
+                    .fontWeight(isToday ? .semibold : .regular)
+                    .foregroundStyle(isToday ? .white : tokens.ink)
+
+                HStack(spacing: 3) {
+                    if hasCalendar {
+                        Circle().fill(isToday ? Color.white : tokens.blue).frame(width: 5, height: 5)
+                    }
+                    if hasPending {
+                        Circle()
+                            .strokeBorder(isToday ? Color.white : tokens.blue, lineWidth: 1.2)
+                            .frame(width: 5, height: 5)
+                    }
+                }
+                .frame(height: 5)
+            }
+            .frame(maxWidth: .infinity)
+            .aspectRatio(1, contentMode: .fit)
+            .background {
+                if isToday {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous).fill(tokens.blue)
+                } else if isSelected {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous).fill(tokens.fill2)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(day.formatted(.dateTime.weekday(.wide).day().month(.wide)))
+        .accessibilityValue(accessibilityValue(dayEvents))
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private func accessibilityValue(_ dayEvents: [NoteEvent]) -> String {
+        guard !dayEvents.isEmpty else { return "No events" }
+        let onCalendar = dayEvents.filter(\.isInCalendar).count
+        let pending = dayEvents.count - onCalendar
+        var parts: [String] = []
+        if onCalendar > 0 { parts.append("\(onCalendar) on your calendar") }
+        if pending > 0 { parts.append("\(pending) found in your notebook, not added") }
+        return parts.joined(separator: ", ")
+    }
+
+    private var legend: some View {
+        HStack(spacing: 18) {
+            HStack(spacing: 7) {
+                Circle().fill(tokens.blue).frame(width: 6, height: 6)
+                Text("On your calendar").font(MemoraFont.caption).foregroundStyle(tokens.ink3)
+            }
+            HStack(spacing: 7) {
+                Circle().strokeBorder(tokens.blue, lineWidth: 1.2).frame(width: 6, height: 6)
+                Text("Found in your notebook").font(MemoraFont.caption).foregroundStyle(tokens.ink3)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: Day detail
+
+    @ViewBuilder
+    private var dayDetail: some View {
+        if let selectedDay {
+            let dayEvents = events(on: selectedDay)
+            Block(title: selectedDay.formatted(.dateTime.weekday(.wide).day().month(.wide))) {
+                if dayEvents.isEmpty {
+                    Text("Nothing on this day.")
+                        .font(MemoraFont.callout)
+                        .foregroundStyle(tokens.ink3)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(dayEvents) { event in
+                            HStack(spacing: 12) {
+                                EventRow(event: event) {
+                                    if let note = event.note {
+                                        navigator.openNote(note.id, from: .calendar)
+                                    }
+                                }
+                                if !event.isInCalendar {
+                                    Button("Add") { add(event) }
+                                        .font(MemoraFont.caption)
+                                        .fontWeight(.medium)
+                                        .foregroundStyle(tokens.blue)
+                                        .padding(.horizontal, 13)
+                                        .padding(.vertical, 7)
+                                        .glassCapsule(.g1, interactive: true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if events.isEmpty {
+            EmptyStateView(
+                icon: .calendar,
+                title: "No dates yet",
+                message: "Write “lunch with Priya on Thursday” and Memora will offer to put it on your calendar. It never adds anything without asking."
+            )
+        }
+    }
+
+    private func events(on day: Date) -> [NoteEvent] {
+        events.filter { calendar.isDate($0.startDate, inSameDayAs: day) }
+    }
+
+    private func add(_ event: NoteEvent) {
+        calendarDraft = CalendarEventDraft(event: event)
+    }
+
+    private func applyCalendarSave(_ draft: CalendarEventDraft, identifier: String) {
+        guard let sourceID = draft.sourceEventID,
+              let event = events.first(where: { $0.id == sourceID }) else { return }
+        event.title = draft.title
+        event.startDate = draft.startDate
+        event.durationMinutes = draft.durationMinutes
+        event.isAllDay = draft.isAllDay
+        event.location = draft.location.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        event.notes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        event.isInCalendar = true
+        event.calendarEventIdentifier = identifier
+        toast.show("Added to Calendar")
+    }
+
+}
+
+// MARK: - Calendar helpers
+
+extension Calendar {
+    /// The approved design's week starts on Monday.
+    static var memora: Calendar {
+        var calendar = Calendar.current
+        calendar.firstWeekday = 2
+        return calendar
+    }
+
+    func startOfMonth(for date: Date) -> Date {
+        self.date(from: dateComponents([.year, .month], from: date)) ?? date
+    }
+
+    /// Localised single-letter weekday symbols, Monday first.
+    var mondayFirstWeekdaySymbols: [String] {
+        let symbols = veryShortStandaloneWeekdaySymbols
+        guard symbols.count == 7 else { return symbols }
+        return Array(symbols[1...6]) + [symbols[0]]
+    }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "memora-worker",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Memora Cloudflare Worker: stateless Daily Summary gateway to Gemini.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:lan": "wrangler dev --ip 0.0.0.0 --port 8787",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/*.test.js",
+    "types": "wrangler types"
+  },
+  "dependencies": {
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

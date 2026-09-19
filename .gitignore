@@ -1,0 +1,21 @@
+# Secrets / local overrides
+.env
+.env.*
+!.env.example
+Config/LocalOverrides.xcconfig
+
+# Xcode / Swift
+DerivedData/
+build/
+.build/
+*.xcuserstate
+xcuserdata/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# macOS / tooling
+.DS_Store
+__pycache__/
+*.pyc

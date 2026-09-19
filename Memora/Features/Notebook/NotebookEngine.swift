@@ -1,0 +1,869 @@
+//
+//  NotebookEngine.swift
+//  Memora
+//
+//  The infinite notebook's brain.
+//
+//  Responsibilities
+//  ----------------
+//   * owns the in-memory segment list and each segment's live PKDrawing
+//   * extends the document when the user approaches the end
+//   * resolves and records NotebookLocations
+//   * autosaves ink without ever blocking the pen
+//   * hands recognised regions to the OCR and intelligence pipelines
+//
+//  What it deliberately does not do
+//  --------------------------------
+//  It does not own a giant canvas. There is no 10,000,000-unit paper and no
+//  Int.max content height. The notebook is a list of fixed-height segments
+//  that grows by two at a time, forever. The user experiences one continuous
+//  page; the storage layer sees an append-only list.
+//
+
+import Foundation
+import SwiftUI
+import PencilKit
+import SwiftData
+import Observation
+
+@MainActor
+@Observable
+final class NotebookEngine {
+
+    // MARK: - In-memory segment
+
+    /// A segment as the running notebook sees it.
+    /// The `PKDrawing` here is the live, authoritative ink for the session;
+    /// `isDirty` marks it as owing a write to the store.
+    final class LiveSegment: Identifiable {
+        let id: UUID
+        var index: Int
+        var drawing: PKDrawing
+        var typedText: String
+        var typedTextStyle: TypedTextStyle
+        var isDirty: Bool = false
+        var isLoaded: Bool
+
+        init(
+            id: UUID,
+            index: Int,
+            drawing: PKDrawing = PKDrawing(),
+            typedText: String = "",
+            typedTextStyle: TypedTextStyle = .default,
+            isLoaded: Bool = false
+        ) {
+            self.id = id
+            self.index = index
+            self.drawing = drawing
+            self.typedText = typedText
+            self.typedTextStyle = typedTextStyle
+            self.isLoaded = isLoaded
+        }
+    }
+
+    // MARK: - Observable state
+
+    /// Segments in document order.
+    private(set) var segments: [LiveSegment] = []
+
+    /// Current content height in notebook units. Grows, never shrinks.
+    var contentHeight: CGFloat {
+        NotebookGeometry.contentHeight(segmentCount: max(segments.count, 1))
+    }
+
+    /// Visible window, in global notebook units. Written by the scroll host.
+    private(set) var visibleRange: ClosedRange<CGFloat> = 0...1
+
+    /// Fraction of the document currently scrolled, 0…1. Drives the scrollbar.
+    private(set) var scrollProgress: Double = 0
+
+    /// Height of the viewport in notebook units. Drives scrollbar thumb size.
+    private(set) var viewportHeight: CGFloat = 1
+
+    /// Set when something wants the notebook to move to a specific place.
+    /// The scroll host observes this, performs the scroll, then clears it.
+    var pendingJump: NotebookJump?
+
+    /// Set while a note is being visually focused after a jump.
+    var focusedNoteRange: ClosedRange<CGFloat>?
+
+    /// True while ink is being laid down. Used to hide chrome.
+    private(set) var isWriting = false
+
+    /// Margin detections currently on the page, keyed by global Y.
+    private(set) var markers: [MarginMarker] = []
+
+    // MARK: - Dependencies
+
+    private let documentID: UUID
+    private let store: NotebookStore
+    private let recognition: RecognitionCoordinator
+    private let intelligence: AIAnalysisCoordinator
+    private let segmentation: NoteSegmentationService
+    private let settings: AppSettings
+    private let notificationService: NotificationService?
+
+    /// Autosave runs on a pause in writing, and unconditionally on lifecycle
+    /// changes. Serialising a large PKDrawing is expensive, so it is debounced
+    /// and performed off the main actor.
+    private let autosaveDebouncer = Debouncer(seconds: 0.9)
+
+    /// A persistent-store failure should not hammer the disk every 900 ms.
+    /// New edits still use the normal autosave cadence, while a failed save
+    /// gets a slower independent retry even if the user stops writing.
+    private let saveFailureRetryDebouncer = Debouncer(seconds: 5.0)
+
+    /// Recognition waits out a longer pause: the pen lifts many times inside
+    /// one sentence, and recognising a half-written word is worse than waiting.
+    private let recognitionDebouncer = KeyedDebouncer(seconds: RecognitionTuning.debounceInterval)
+
+    /// Segments touched since the last save.
+    private var dirtySegmentIDs: Set<UUID> = []
+
+    init(
+        documentID: UUID,
+        store: NotebookStore,
+        recognition: RecognitionCoordinator,
+        intelligence: AIAnalysisCoordinator,
+        segmentation: NoteSegmentationService,
+        settings: AppSettings,
+        notificationService: NotificationService? = nil
+    ) {
+        self.documentID = documentID
+        self.store = store
+        self.recognition = recognition
+        self.intelligence = intelligence
+        self.segmentation = segmentation
+        self.settings = settings
+        self.notificationService = notificationService
+    }
+
+    // MARK: - Lifecycle
+
+    /// Loads the segment skeleton. Ink itself is loaded lazily, per segment,
+    /// as the segment enters the live window — so opening the notebook is
+    /// O(segments) metadata, not O(total ink).
+    func open() async {
+        let descriptors = await store.loadSegmentDescriptors(documentID: documentID)
+        if descriptors.isEmpty {
+            // A brand new notebook: lay down the initial runway.
+            let created = await store.createSegments(
+                documentID: documentID,
+                startingAt: 0,
+                count: NotebookGeometry.initialSegmentCount
+            )
+            segments = created.map { LiveSegment(id: $0.id, index: $0.index, isLoaded: true) }
+        } else {
+            segments = descriptors
+                .sorted { $0.index < $1.index }
+                .map {
+                    LiveSegment(
+                        id: $0.id,
+                        index: $0.index,
+                        typedText: $0.typedText,
+                        typedTextStyle: $0.typedTextStyle
+                    )
+                }
+        }
+        Log.info(Log.notebook, "notebook opened with \(segments.count) segments")
+        await ensureTrailingRunway()
+
+        // Notes written before this build could read a line as it was written
+        // are caught up in the background. Opening the notebook never waits
+        // for it, and it never runs twice for the same text.
+        Task { [weak self] in await self?.catchUpLocalExtraction() }
+    }
+
+    /// Reads any note whose current text the extractor has not seen yet.
+    private func catchUpLocalExtraction() async {
+        guard settings.recogniseHandwriting else { return }
+        let pending = await store.notesAwaitingLocalExtraction(documentID: documentID)
+        guard !pending.isEmpty else { return }
+        Log.debug(Log.notebook, "reading \(pending.count) note(s) not yet extracted")
+        for note in pending {
+            guard !Task.isCancelled else { return }
+            await extractItems(from: note.recognisedText, noteID: note.id)
+        }
+        await refreshMarkers()
+    }
+
+    /// Loads one segment's ink. Decoding happens off the main actor.
+    func loadInk(for segmentID: UUID) async {
+        guard let segment = segments.first(where: { $0.id == segmentID }), !segment.isLoaded else { return }
+        let data = await store.loadDrawingData(segmentID: segmentID)
+        let drawing = await Task.detached(priority: .userInitiated) {
+            DrawingCodec.decode(data)
+        }.value
+
+        // The host keeps an unloaded canvas non-editable, but recheck after
+        // suspension as a final data-safety guard. Never let an older archived
+        // snapshot overwrite a live drawing that became loaded/dirty while I/O
+        // was in flight.
+        guard !segment.isLoaded, !segment.isDirty else { return }
+        segment.drawing = drawing
+        segment.isLoaded = true
+    }
+
+    /// Flushes everything. Called on scene phase changes and on close.
+    func flush() async {
+        await autosaveDebouncer.cancel()
+        await saveFailureRetryDebouncer.cancel()
+        await persistDirtySegments()
+    }
+
+    /// Applies the master handwriting/intelligence preference immediately.
+    /// Turning it off cancels pending OCR and network analysis and removes
+    /// contextual glyphs. Turning it back on rechecks the currently visible
+    /// loaded segments without scanning an arbitrarily long notebook.
+    func recognitionPreferenceChanged(isEnabled: Bool) async {
+        if !isEnabled {
+            await recognitionDebouncer.cancelAll()
+            await intelligence.suspend()
+            markers.removeAll()
+            return
+        }
+
+        let first = NotebookGeometry.split(globalY: visibleRange.lowerBound).index
+        let last = NotebookGeometry.split(globalY: max(visibleRange.lowerBound, visibleRange.upperBound - 0.5)).index
+        for segment in segments where segment.index >= first && segment.index <= last && segment.isLoaded {
+            scheduleRecognition(for: segment.id)
+        }
+    }
+
+    // MARK: - Segment order + location resolution
+
+    var segmentOrder: [UUID] { segments.map(\.id) }
+
+    func segment(withID id: UUID) -> LiveSegment? {
+        segments.first { $0.id == id }
+    }
+
+    func globalY(for location: NotebookLocation) -> CGFloat? {
+        location.resolveGlobalY(segmentOrder: segmentOrder)
+    }
+
+    func location(forGlobalY y: CGFloat, height: CGFloat = 0) -> NotebookLocation? {
+        NotebookLocation.fromGlobalY(
+            y,
+            documentID: documentID,
+            segmentOrder: segmentOrder,
+            height: height
+        )
+    }
+
+    // MARK: - Extension
+    //
+    // The one rule that makes infinity feel seamless: segments are only ever
+    // *appended*. Existing segments never move and never change height, so
+    // extending the notebook cannot move the content under the user's pen,
+    // cannot change the scroll offset, and cannot make the scrollbar jump.
+
+    /// Called by the scroll host as the viewport moves.
+    func viewportDidChange(visible: ClosedRange<CGFloat>, viewportHeight: CGFloat) {
+        self.visibleRange = visible
+        self.viewportHeight = max(1, viewportHeight)
+
+        let maxScroll = max(0, contentHeight - viewportHeight)
+        scrollProgress = maxScroll > 0 ? min(1, max(0, Double(visible.lowerBound / maxScroll))) : 0
+
+        Task { await ensureTrailingRunway() }
+    }
+
+    /// Guarantees at least one full segment of blank paper below the deepest
+    /// point the user can currently see or write at.
+    func ensureTrailingRunway() async {
+        let needUpTo = visibleRange.upperBound + NotebookGeometry.extensionTriggerDistance
+        guard needUpTo > contentHeight else { return }
+        await extendNotebook()
+    }
+
+    /// Appends a batch of segments. Preserves every existing drawing, every
+    /// note anchor and the current scroll position by construction.
+    @discardableResult
+    func extendNotebook() async -> Int {
+        let startIndex = (segments.map(\.index).max() ?? -1) + 1
+        let created = await store.createSegments(
+            documentID: documentID,
+            startingAt: startIndex,
+            count: NotebookGeometry.extensionBatchSize
+        )
+        guard !created.isEmpty else { return 0 }
+        let new = created.map { LiveSegment(id: $0.id, index: $0.index, isLoaded: true) }
+        segments.append(contentsOf: new)
+        segments.sort { $0.index < $1.index }
+        Log.debug(Log.notebook, "notebook extended to \(segments.count) segments (\(Int(contentHeight)) units)")
+        return new.count
+    }
+
+    // MARK: - Writing
+
+    func writingBegan(inSegment segmentID: UUID) {
+        isWriting = true
+        // Only cancel recognition for the segment the user resumed writing in.
+        // A pending OCR pass in another segment must not be lost just because
+        // the Pencil crossed a segment boundary.
+        Task { await recognitionDebouncer.cancel(key: segmentID) }
+    }
+
+    /// Captures the live PencilKit drawing on every canvas change without
+    /// serialising it synchronously. This matters for lifecycle recovery: if
+    /// iOS backgrounds the app before PencilKit delivers the normal stroke-end
+    /// callback, `flush()` still knows this segment must be persisted.
+    func drawingChanged(inSegment segmentID: UUID, drawing: PKDrawing) {
+        guard let segment = segment(withID: segmentID) else { return }
+        segment.drawing = drawing
+        segment.isDirty = true
+        segment.isLoaded = true
+        dirtySegmentIDs.insert(segmentID)
+        scheduleAutosave()
+    }
+
+    /// The pen lifted. This is the only place the notebook reacts to ink, and
+    /// it does four cheap things and nothing expensive:
+    ///   1. marks the segment dirty
+    ///   2. records the last writing location (for Continue writing)
+    ///   3. schedules an autosave
+    ///   4. schedules recognition
+    func writingEnded(
+        inSegment segmentID: UUID,
+        drawing: PKDrawing,
+        interactionY: CGFloat? = nil
+    ) {
+        isWriting = false
+
+        guard let segment = segment(withID: segmentID) else { return }
+        segment.drawing = drawing
+        segment.isDirty = true
+        segment.isLoaded = true
+        dirtySegmentIDs.insert(segmentID)
+
+        // Where the user's most recent interaction actually ended, in this
+        // segment's canonical coordinates. The whole drawing's bottom is only
+        // a lifecycle fallback: using it for every edit would make Continue
+        // Writing jump to old ink below the line the user just changed.
+        let bounds = DrawingCodec.verticalBounds(of: drawing.strokes)
+        let fallbackY = bounds?.upperBound ?? 0
+        let offsetY = interactionY.flatMap { $0.isFinite ? $0 : nil } ?? fallbackY
+        let location = NotebookLocation(
+            documentID: documentID,
+            segmentID: segmentID,
+            offsetY: min(offsetY, NotebookGeometry.segmentHeight)
+        )
+
+        Task { [weak self] in
+            guard let self else { return }
+            await self.store.recordLastWritingLocation(
+                documentID: self.documentID,
+                location: location,
+                at: .now
+            )
+        }
+
+        scheduleAutosave()
+        scheduleRecognition(for: segmentID)
+        Task { await ensureTrailingRunway() }
+    }
+
+    func typedTextChanged(inSegment segmentID: UUID, text: String, style: TypedTextStyle) {
+        guard let segment = segment(withID: segmentID) else { return }
+        segment.typedText = text
+        segment.typedTextStyle = style
+        segment.isDirty = true
+        dirtySegmentIDs.insert(segmentID)
+
+        // Typing is still writing: Continue Writing should return to it even
+        // when the page contains no Pencil strokes. The stable segment anchor
+        // is enough; UITextView restores the caret inside that segment.
+        let location = NotebookLocation(
+            documentID: documentID,
+            segmentID: segmentID,
+            offsetY: 60
+        )
+        Task { [store, documentID] in
+            await store.recordLastWritingLocation(documentID: documentID, location: location, at: .now)
+        }
+
+        scheduleAutosave()
+        scheduleRecognition(for: segmentID)
+    }
+
+    func typedTextStyleChanged(inSegment segmentID: UUID, style: TypedTextStyle) {
+        guard let segment = segment(withID: segmentID), segment.typedTextStyle != style else { return }
+        segment.typedTextStyle = style
+        segment.isDirty = true
+        dirtySegmentIDs.insert(segmentID)
+        scheduleAutosave()
+    }
+
+    /// Records where the user is looking, so reopening the notebook returns
+    /// them to the same place even if they didn't write anything.
+    func recordViewedLocation() {
+        guard let location = location(forGlobalY: visibleRange.lowerBound) else { return }
+        Task { [store, documentID] in
+            await store.recordLastViewedLocation(documentID: documentID, location: location)
+        }
+    }
+
+    // MARK: - Autosave
+
+    private func scheduleAutosave() {
+        Task { [weak self] in
+            await self?.autosaveDebouncer.schedule { [weak self] in
+                await self?.persistDirtySegments()
+            }
+        }
+    }
+
+    /// Serialises and writes every dirty segment. Encoding happens on a
+    /// detached task; only the store write touches the model actor.
+    private func persistDirtySegments() async {
+        let ids = dirtySegmentIDs
+        guard !ids.isEmpty else { return }
+        dirtySegmentIDs.removeAll()
+
+        var payloads: [NotebookStore.SegmentWrite] = []
+        for id in ids {
+            guard let segment = segment(withID: id) else { continue }
+            let drawing = segment.drawing
+            let typed = segment.typedText
+            let data = await Task.detached(priority: .utility) {
+                DrawingCodec.encode(drawing)
+            }.value
+            payloads.append(
+                NotebookStore.SegmentWrite(
+                    id: id,
+                    drawingData: data,
+                    typedText: typed,
+                    typedTextStyle: segment.typedTextStyle,
+                    hasContent: data != nil || !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            )
+        }
+
+        let didPersist = await store.writeSegments(payloads)
+        if didPersist {
+            // A segment may have changed again while an older snapshot was
+            // being encoded/saved. Only mark it clean when no newer edit is
+            // already queued in `dirtySegmentIDs`.
+            for id in ids where !dirtySegmentIDs.contains(id) {
+                segment(withID: id)?.isDirty = false
+            }
+            Log.debug(Log.notebook, "autosaved \(payloads.count) segment(s)")
+        } else {
+            // Keep the live PKDrawing authoritative and retry after another
+            // quiet period. No user ink is discarded because persistence had
+            // a transient failure.
+            dirtySegmentIDs.formUnion(ids)
+            for id in ids { segment(withID: id)?.isDirty = true }
+            Task { [weak self] in
+                await self?.saveFailureRetryDebouncer.schedule { [weak self] in
+                    await self?.persistDirtySegments()
+                }
+            }
+        }
+    }
+
+    // MARK: - Recognition → notes → intelligence
+
+    private func scheduleRecognition(for segmentID: UUID) {
+        // Keyboard text does not depend on the handwriting-recognition switch,
+        // so every content change reaches reconciliation. `runRecognition`
+        // decides whether Vision itself should run.
+        Task { [weak self] in
+            await self?.recognitionDebouncer.schedule(key: segmentID) { [weak self] in
+                await self?.runRecognition(for: segmentID)
+            }
+        }
+    }
+
+    /// The invisible part. Runs after the pen has been still long enough that
+    /// the user has finished a thought, and is fully cancellable the moment
+    /// they start writing again.
+    private func runRecognition(for segmentID: UUID) async {
+        guard let segment = segment(withID: segmentID) else { return }
+        let drawing = segment.drawing
+
+        // Keyboard text is exact source text, not OCR. Keep it in its own
+        // stable note so typed and handwritten regions can coexist on one
+        // segment and can be deleted/reconciled independently.
+        let typed = segment.typedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var typedIDs = Set<UUID>()
+        if !typed.isEmpty {
+            let estimatedLines = max(1, typed.split(separator: "\n", omittingEmptySubsequences: false).count)
+            let location = NotebookLocation(
+                documentID: documentID,
+                segmentID: segmentID,
+                offsetY: 60,
+                offsetX: NotebookGeometry.writingMarginLeading,
+                height: min(
+                    NotebookGeometry.segmentHeight - 120,
+                    max(NotebookGeometry.ruleHeight * 2, CGFloat(estimatedLines) * 38)
+                )
+            )
+            let noteID = await store.upsertNote(
+                documentID: documentID,
+                location: location,
+                recognisedText: typed,
+                displayPage: segment.index + 1,
+                sourceKind: .typed
+            )
+            if let noteID {
+                typedIDs.insert(noteID)
+                // Typed text is indexed locally even when handwriting reading
+                // is disabled, but the Intelligence master switch still means
+                // no network analysis of any writing.
+                if settings.recogniseHandwriting {
+                    await intelligence.enqueue(noteID: noteID)
+                }
+                await extractItems(from: typed, noteID: noteID)
+            }
+        }
+        let removedTypedTasks = await store.reconcileNotes(
+            documentID: documentID,
+            segmentID: segmentID,
+            sourceKind: .typed,
+            keeping: typedIDs
+        )
+        cancelNotifications(for: removedTypedTasks)
+
+        // A fully erased Pencil page can be reconciled without Vision, even
+        // when recognition is disabled. This prevents erased notes lingering
+        // in local search forever. For non-empty drawings, disabling
+        // recognition leaves the last derived text untouched.
+        if drawing.strokes.isEmpty {
+            let removedHandwritingTasks = await store.reconcileNotes(
+                documentID: documentID,
+                segmentID: segmentID,
+                sourceKind: .handwriting,
+                keeping: []
+            )
+            cancelNotifications(for: removedHandwritingTasks)
+            await refreshMarkers()
+            return
+        }
+
+        guard settings.recogniseHandwriting else {
+            await refreshMarkers()
+            return
+        }
+
+        // 1. Group the segment's strokes into note-sized regions. A non-empty
+        // drawing that produces no regions is treated as segmentation
+        // uncertainty, not deletion; cached notes are preserved.
+        let regions = segmentation.regions(in: drawing)
+        guard !regions.isEmpty else {
+            await refreshMarkers()
+            return
+        }
+
+        var handwritingIDs = Set<UUID>()
+
+        for region in regions {
+            guard !Task.isCancelled else { return }
+
+            let location = NotebookLocation(
+                documentID: documentID,
+                segmentID: segmentID,
+                offsetY: region.bounds.minY,
+                offsetX: region.bounds.minX,
+                height: region.bounds.height
+            )
+
+            // 2. Recognise only that region's ink, off the main thread.
+            //    Which engine reads it is the recognition service's decision,
+            //    not the notebook's; what comes back here is normalised text
+            //    whatever answered.
+            let reading = await recognition.recognise(
+                drawing: drawing,
+                rect: region.bounds,
+                context: HandwritingRecognitionContext(
+                    region: region.bounds,
+                    pageIndex: segment.index + 1
+                )
+            )
+            let text = reading.text
+
+            guard !Task.isCancelled else { return }
+
+            // 3. Attach the text to the note that owns this place on the page,
+            //    creating the note if this is new writing. Source kind keeps
+            //    keyboard text at the same coordinates from stealing the ID.
+            let noteID = await store.upsertNote(
+                documentID: documentID,
+                location: location,
+                recognisedText: text,
+                displayPage: NotebookGeometry.split(
+                    globalY: NotebookGeometry.segmentTop(index: segment.index) + region.bounds.minY
+                ).index + 1,
+                sourceKind: .handwriting
+            )
+
+            if let noteID {
+                handwritingIDs.insert(noteID)
+
+                // 3b. Say so when writing could not be read, rather than
+                //     leaving a silently empty note behind.
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if looksLikeWriting(region) {
+                        await store.markRegionUnrecognised(noteID: noteID, location: location)
+                    }
+                } else {
+                    await store.clearUnrecognisedMark(noteID: noteID)
+                }
+
+                // 4. Read tasks and dates straight out of the recognised text,
+                //    on this device, now. This is what puts something the
+                //    reader just wrote into Today's Tasks and into the
+                //    calendar suggestions without waiting for the evening.
+                await extractItems(from: text, noteID: noteID)
+                // 5. Ask the backend for an interpretation. Never blocking,
+                //    never required, never on the writing path.
+                if !text.isEmpty { await intelligence.enqueue(noteID: noteID) }
+            }
+        }
+
+        let removedHandwritingTasks = await store.reconcileNotes(
+            documentID: documentID,
+            segmentID: segmentID,
+            sourceKind: .handwriting,
+            keeping: handwritingIDs
+        )
+        cancelNotifications(for: removedHandwritingTasks)
+        await refreshMarkers()
+    }
+
+    /// Whether an unreadable region was probably *writing*.
+    ///
+    /// A diagram, an arrow or a box is not a failed reading, and marking every
+    /// sketch "not recognised" would turn a useful admission into wallpaper.
+    /// Writing is several small strokes in a wide, shallow band; a drawing is
+    /// usually fewer, larger strokes in a tall one.
+    private func looksLikeWriting(_ region: NoteSegmentationService.Region) -> Bool {
+        guard region.strokeCount >= 3 else { return false }
+        guard region.bounds.width > region.bounds.height else { return false }
+        return region.bounds.height <= NotebookGeometry.ruleHeight * 2.5
+    }
+
+    /// Hands one note's text to the on-device extractor and applies the
+    /// result. Always called — including for text that yields nothing — so a
+    /// task withdrawn by erasing the sentence that produced it goes away.
+    ///
+    /// The parse itself runs off the main actor. It is only a data detector
+    /// and two regexes, but nothing that isn't ink belongs on the ink path.
+    private func extractItems(from text: String, noteID: UUID) async {
+        guard settings.recogniseHandwriting else { return }
+        let extraction = await Task.detached(priority: .utility) {
+            NoteItemExtractor.extract(from: text)
+        }.value
+        await store.applyLocalExtraction(extraction, to: noteID)
+    }
+
+    // MARK: - Deleting
+
+    /// Deletes a note *and* the writing it was derived from.
+    ///
+    /// A note is a region of the notebook rather than a file, so deleting only
+    /// the record would be a lie: the strokes would still be on the page and
+    /// the next recognition pass would produce the note again. So this erases
+    /// the ink inside the note's region — or the segment's typed text — and
+    /// then removes the derived note, its tasks, its dates and its glyphs.
+    ///
+    /// It runs through the engine rather than the store because the engine
+    /// owns the live `PKDrawing` for a loaded segment. Rewriting the archived
+    /// ink behind its back would simply be overwritten by the next autosave.
+    ///
+    /// This cannot be undone from here, which is why the only caller asks
+    /// first.
+    @discardableResult
+    func deleteNote(_ noteID: UUID) async -> Bool {
+        guard let snapshot = await store.noteDescriptor(id: noteID) else { return false }
+
+        if let location = snapshot.location, location.documentID == documentID {
+            await eraseWriting(for: snapshot, at: location)
+        }
+
+        let removedTaskIDs = await store.deleteNote(id: noteID)
+        cancelNotifications(for: removedTaskIDs)
+        await refreshMarkers()
+        Log.info(Log.notebook, "deleted note \(Log.tag(noteID)) and its writing")
+        return true
+    }
+
+    /// Removes the source the note was derived from, and nothing else on the
+    /// page. A stroke counts as part of the region when its middle lies
+    /// inside it, so a long descender or a margin line that merely passes
+    /// through a neighbouring note is not taken with it.
+    private func eraseWriting(for snapshot: NoteSnapshot, at location: NotebookLocation) async {
+        let segmentID = location.segmentID
+        guard segments.contains(where: { $0.id == segmentID }) else { return }
+
+        if snapshot.sourceKind == .typed {
+            guard let segment = segment(withID: segmentID), !segment.typedText.isEmpty else { return }
+            segment.typedText = ""
+            segment.isDirty = true
+            dirtySegmentIDs.insert(segmentID)
+            await persistDirtySegments()
+            return
+        }
+
+        // Ink has to be read off disk before it can be edited, or an unloaded
+        // segment would be "erased" by writing an empty drawing over it.
+        await loadInk(for: segmentID)
+        guard let segment = segment(withID: segmentID), !segment.drawing.strokes.isEmpty else { return }
+
+        let region = location.offsetY ... (location.offsetY + max(location.height, 1))
+        let kept = segment.drawing.strokes.filter { stroke in
+            let box = stroke.renderBounds
+            let middle = box.midY
+            return !region.contains(middle)
+        }
+        guard kept.count != segment.drawing.strokes.count else { return }
+
+        segment.drawing = PKDrawing(strokes: kept)
+        segment.isDirty = true
+        segment.isLoaded = true
+        dirtySegmentIDs.insert(segmentID)
+        await persistDirtySegments()
+
+        // Whatever is left in that segment is still the reader's writing, so
+        // let the normal pass re-derive it rather than assuming it is gone.
+        scheduleRecognition(for: segmentID)
+    }
+
+    // MARK: - Margin markers
+    //
+    // Markers are derived state. The store owns detections; this is only the
+    // resolved-to-a-position view of the unresolved ones. A detection whose
+    // address no longer names a segment in this document simply has no glyph
+    // — it is never deleted for being unplaceable.
+
+    /// Rebuilds the margin glyph list from the store's unresolved detections.
+    func refreshMarkers() async {
+        guard settings.recogniseHandwriting else {
+            markers = []
+            return
+        }
+        let detections = await store.loadUnresolvedDetections(documentID: documentID)
+        markers = detections
+            .compactMap { detection -> MarginMarker? in
+                guard
+                    let location = detection.location,
+                    let y = globalY(for: location)
+                else { return nil }
+                return MarginMarker(
+                    id: detection.id,
+                    kind: detection.kind,
+                    title: detection.title,
+                    subtitle: detection.subtitle,
+                    globalY: y,
+                    noteID: detection.noteID,
+                    relatedEventID: detection.relatedEventID,
+                    relatedTaskID: detection.relatedTaskID
+                )
+            }
+            .sorted { $0.globalY < $1.globalY }
+    }
+
+    /// Marks one detection handled. The glyph goes immediately rather than on
+    /// the next refresh, so a tap never leaves a chip behind.
+    func resolveMarker(_ id: UUID) async {
+        markers.removeAll { $0.id == id }
+        await store.resolveDetection(id: id)
+    }
+
+    private func cancelNotifications(for taskIDs: [UUID]) {
+        guard let notificationService else { return }
+        for taskID in taskIDs { notificationService.cancel(taskID: taskID) }
+    }
+
+    // MARK: - Jumping
+
+    /// Requests a move to a stable notebook address.
+    ///
+    /// If the address names a segment this document no longer has — which
+    /// should not happen, but a corrupt store or a restored backup could
+    /// produce it — we say so rather than silently scrolling to the top.
+    @discardableResult
+    func requestJump(to location: NotebookLocation, focus: Bool, animated: Bool = true) -> Bool {
+        guard location.documentID == documentID else { return false }
+        guard let y = globalY(for: location) else {
+            Log.error(Log.notebook, "jump target \(location.debugSummary) not present in document")
+            return false
+        }
+        pendingJump = NotebookJump(
+            globalY: y,
+            height: location.height,
+            animated: animated,
+            shouldFocus: focus
+        )
+        return true
+    }
+
+    /// Restores the last place the user actually wrote. Used by "Continue writing".
+    func requestContinueWriting() async -> Bool {
+        guard let location = await store.lastWritingLocation(documentID: documentID) else {
+            // Nothing written yet: land at the top of a fresh notebook, which
+            // is the honest answer rather than a fake position.
+            pendingJump = NotebookJump(globalY: 0, height: 0, animated: false, shouldFocus: false)
+            return false
+        }
+        return requestJump(to: location, focus: false, animated: false)
+    }
+
+    /// Restores the last place the user was looking.
+    func requestRestoreLastViewed() async {
+        guard let location = await store.lastViewedLocation(documentID: documentID),
+              let y = globalY(for: location) else { return }
+        pendingJump = NotebookJump(globalY: y, height: 0, animated: false, shouldFocus: false)
+    }
+
+    func consumeJump() -> NotebookJump? {
+        defer { pendingJump = nil }
+        return pendingJump
+    }
+
+    /// Called by the scroll host once a focus jump has landed.
+    func beginFocus(range: ClosedRange<CGFloat>) {
+        focusedNoteRange = range
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.2))
+            self?.focusedNoteRange = nil
+        }
+    }
+
+    // MARK: - Scrollbar control
+
+    /// Drives the notebook from the custom scrollbar. `progress` is 0…1 of the
+    /// scrollable range, which is what a scrollbar thumb naturally expresses.
+    func scrub(toProgress progress: Double) {
+        let maxScroll = max(0, contentHeight - viewportHeight)
+        let target = CGFloat(min(1, max(0, progress))) * maxScroll
+        pendingJump = NotebookJump(globalY: target, height: 0, animated: false, shouldFocus: false, isScrub: true)
+    }
+}
+
+// MARK: - Supporting values
+
+/// A requested move within the notebook.
+struct NotebookJump: Equatable {
+    /// Where to go, in global notebook units.
+    let globalY: CGFloat
+    /// Height of the region, so the host can frame it rather than pin its top edge.
+    let height: CGFloat
+    let animated: Bool
+    let shouldFocus: Bool
+    /// Scrubs come from the scrollbar and are positioned exactly, not framed.
+    var isScrub: Bool = false
+}
+
+/// A margin glyph, resolved to a position on the current page.
+struct MarginMarker: Identifiable, Equatable {
+    let id: UUID
+    let kind: DetectionKind
+    let title: String
+    let subtitle: String
+    let globalY: CGFloat
+    let noteID: UUID?
+    let relatedEventID: UUID?
+    let relatedTaskID: UUID?
+}

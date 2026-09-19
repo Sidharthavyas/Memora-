@@ -1,0 +1,28 @@
+// Dev.xcconfig
+// Local development. Talks to a backend on the same machine.
+//
+// No secret of any kind belongs in this file. The API key lives only in the
+// backend's own environment.
+
+#include "Base.xcconfig"
+
+MemoraEnvironment = development
+MemoraAPIBaseURL = http:/$()/127.0.0.1:8787
+
+// MemoraEnvironment / MemoraAPIBaseURL reach the app through Config/Info.plist,
+// which substitutes these two build settings. There is deliberately no
+// INFOPLIST_KEY_ line for them: Xcode only injects Info.plist keys it defines
+// itself and drops unknown ones silently, which is what hid the wrong backend
+// address on device for so long.
+// The ATS exception itself is a nested dictionary, which no build setting can
+// express either, so it lives in Config/Info.plist too.
+INFOPLIST_KEY_NSLocalNetworkUsageDescription = Memora uses your local network only when a development build connects to a backend running on your Mac.
+
+PRODUCT_BUNDLE_IDENTIFIER = com.memora.notebook.dev
+INFOPLIST_KEY_CFBundleDisplayName = Memora Dev
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG MEMORA_DEV
+
+// Machine-local overrides — signing team, LAN backend address, personal bundle
+// identifier. Optional include, so the project still builds when the file is
+// absent. Last include wins, so anything set there overrides the above.
+#include? "LocalOverrides.xcconfig"

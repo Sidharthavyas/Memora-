@@ -1,0 +1,62 @@
+// Base.xcconfig
+// Settings shared by every configuration.
+
+PRODUCT_NAME = Memora
+PRODUCT_BUNDLE_IDENTIFIER = com.memora.notebook
+CURRENT_PROJECT_VERSION = 1
+MARKETING_VERSION = 1.0
+
+IPHONEOS_DEPLOYMENT_TARGET = 18.0
+SWIFT_VERSION = 5.0
+
+// Desktop. Mac Catalyst gives the notebook a real Mac window, a menu bar and
+// trackpad/mouse drawing, which is the point: the iPad is where Memora is
+// written with a Pencil, the Mac is where it is written with whatever is
+// already under your hands.
+//
+// Device family 6 is the Mac idiom ("Optimize interface for Mac") rather than
+// a scaled-up iPad canvas, so controls are Mac-sized and the window resizes
+// freely instead of being letterboxed.
+TARGETED_DEVICE_FAMILY = 1,2,6
+SUPPORTED_PLATFORMS = iphoneos iphonesimulator macosx
+SUPPORTS_MACCATALYST = YES
+// Keep one bundle identifier across iPad and Mac so the same iCloud container,
+// and therefore the same notebook, is reachable from both.
+DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO
+MACOSX_DEPLOYMENT_TARGET = 15.0
+
+// Landscape and portrait, both idioms — the notebook is used both ways and
+// Stage Manager can present any size.
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+
+// Multitasking. Required for Split View, Slide Over and Stage Manager.
+INFOPLIST_KEY_UIRequiresFullScreen = NO
+INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES
+INFOPLIST_KEY_UILaunchScreen_Generation = YES
+INFOPLIST_KEY_CFBundleDisplayName = Memora
+
+// Export compliance. Memora's only cryptography is the HTTPS the system
+// provides and Apple's own CloudKit transport, both of which are exempt.
+// Declaring it here answers the App Store Connect question at build time
+// instead of by hand on every upload.
+INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO
+
+// Permission strings. Each one says what the permission is actually for.
+INFOPLIST_KEY_NSCalendarsWriteOnlyAccessUsageDescription = Memora asks before adding anything. Allowing this lets it put dates you have written by hand onto your calendar.
+INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = After you choose Add, Memora uses Calendar access to show your writable calendars and save only the event you explicitly confirm.
+INFOPLIST_KEY_NSRemindersFullAccessUsageDescription = Allowing this lets Memora turn a task you have written into a reminder, after you confirm it.
+INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = Memora shows the weather beside today's date. Your location is used only to look that up, only while the app is open, and is never stored or sent anywhere else.
+
+// Info.plist. Xcode generates most of it from the INFOPLIST_KEY_* settings
+// here, and merges that on top of this file, which carries the handful of keys
+// Xcode has no setting for: Memora's own configuration keys and the ATS
+// exception a device needs to reach a Mac over the LAN.
+INFOPLIST_FILE = Config/Info.plist
+
+// SwiftData managed CloudKit sync. The actual CloudKit container must be
+// created/assigned to the signing team in Xcode before device/App Store use.
+CODE_SIGN_ENTITLEMENTS = Config/Memora.entitlements
+ICLOUD_CONTAINER_IDENTIFIER = iCloud.com.memora.notebook
+INFOPLIST_KEY_UIBackgroundModes = fetch
+INFOPLIST_KEY_BGTaskSchedulerPermittedIdentifiers = $(PRODUCT_BUNDLE_IDENTIFIER).daily-summary

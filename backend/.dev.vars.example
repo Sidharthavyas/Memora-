@@ -1,0 +1,9 @@
+# Copy to .dev.vars for local development. Never commit .dev.vars.
+# Provider keys are Worker secrets and must never be placed in the iOS app.
+GEMINI_API_KEY=replace-with-a-local-development-key
+
+# Optional. Set this and the Worker falls back to Groq's models when the
+# primary model is rate-limited, unavailable or times out. Leave it empty and
+# the Worker uses the primary model alone — no fallback, no extra quota.
+# Get a key at https://console.groq.com/keys
+GROQ_API_KEY=
