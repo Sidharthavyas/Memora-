@@ -39,6 +39,7 @@ struct NotebookView: View {
                 engine: engine,
                 toolState: toolState,
                 typingStyle: toolState.typingStyle,
+                showsDiagnostics: settings.showsNotebookDiagnostics,
                 settings: settings,
                 appearance: appearance,
                 bridge: hostBridge,
@@ -347,6 +348,15 @@ struct NotebookCanvasHost: UIViewControllerRepresentable {
     /// Reading it at the call site establishes that dependency, and being
     /// `Hashable` lets SwiftUI diff it.
     let typingStyle: TypedTextStyle
+
+    /// Passed as a value for exactly the reason `typingStyle` above is.
+    ///
+    /// It lives on `settings`, which is only a reference here, and no part of
+    /// `NotebookView`'s body reads this particular property — so flipping the
+    /// switch in Settings registered no dependency, never invalidated this
+    /// view, never re-ran `updateUIViewController`, and the overlay simply
+    /// never appeared. The same trap, one property along.
+    let showsDiagnostics: Bool
     let settings: AppSettings
     let appearance: MemoraAppearance
     let bridge: NotebookHostBridge

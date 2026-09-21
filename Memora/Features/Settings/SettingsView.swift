@@ -318,11 +318,27 @@ struct SettingsView: View {
                 .buttonStyle(.plain)
 
                 Button { navigator.push(.privacy) } label: {
-                    SettingsRow(icon: .lock, label: "Privacy", showsSeparator: false) {
+                    SettingsRow(icon: .lock, label: "Privacy") {
                         Glyph(.chevron, size: 14).foregroundStyle(tokens.ink3)
                     }
                 }
                 .buttonStyle(.plain)
+
+                // A diagnostic, not a feature. It draws the notebook's own
+                // structure over the page so a spot that will not take a
+                // stroke can say why, instead of the reader having to describe
+                // a feeling.
+                SettingsRow(
+                    icon: .warning,
+                    label: "Show page diagnostics",
+                    detail: "Draws segment edges and which areas accept the pen",
+                    showsSeparator: false
+                ) {
+                    MemoraToggle(isOn: Binding(
+                        get: { settings.showsNotebookDiagnostics },
+                        set: { settings.showsNotebookDiagnostics = $0 }
+                    ))
+                }
             }
         }
         .padding(.bottom, 30)

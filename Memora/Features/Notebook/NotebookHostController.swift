@@ -71,6 +71,11 @@ final class NotebookHostController: UIViewController {
     private let zoomHost = UIView()
     private let paperContainer = PaperView()
 
+    /// Draws the segment boundaries and each live canvas's input state over
+    /// the page. Added only while the Settings switch is on, never takes a
+    /// touch, and changes nothing about how the notebook behaves.
+    private var diagnostics: NotebookDiagnosticsView?
+
     /// Sits directly behind the scroll view, same frame, and does nothing but
     /// cast the sheet's shadow. The scroll view has to clip its own content to
     /// the rounded corners, and a clipping view cannot draw a shadow outside
@@ -88,6 +93,10 @@ final class NotebookHostController: UIViewController {
     private var liveTextViews: [UUID: SegmentTextView] = [:]
     private var textViewPool: [SegmentTextView] = []
     private var activeTypingSegmentID: UUID?
+
+    /// The segment the reader most recently put a stroke into. Undo needs a
+    /// deterministic answer when nothing holds first responder.
+    private var lastWrittenSegmentID: UUID?
 
     /// Presentation scale: notebook units → points.
     private var scale: CGFloat = 1
@@ -374,10 +383,52 @@ final class NotebookHostController: UIViewController {
                           let canvas = self.liveCanvases[segmentID],
                           canvas.segmentID == segmentID else { return }
                     self.install(segment: live, into: canvas)
+                    self.refreshDiagnostics()
                 }
             }
         }
 
+        refreshDiagnostics()
+    }
+
+    // MARK: - Diagnostics overlay
+
+    /// Puts the overlay in sync with the Settings switch and with what the
+    /// live window currently looks like.
+    private func refreshDiagnostics() {
+        guard settings.showsNotebookDiagnostics else {
+            diagnostics?.removeFromSuperview()
+            diagnostics = nil
+            return
+        }
+
+        let overlay: NotebookDiagnosticsView
+        if let existing = diagnostics {
+            overlay = existing
+        } else {
+            overlay = NotebookDiagnosticsView(frame: .zero)
+            view.addSubview(overlay)
+            diagnostics = overlay
+        }
+
+        // On the controller's own view, at viewport size. Inside
+        // `paperContainer` it would be the height of the whole notebook, which
+        // is far past what UIKit will back with a bitmap — it drew nothing.
+        view.bringSubviewToFront(overlay)
+        overlay.frame = view.bounds
+
+        let states: [NotebookDiagnosticsView.CanvasState] = liveCanvases.compactMap { id, canvas in
+            guard let segment = engine.segment(withID: id) else { return nil }
+            return NotebookDiagnosticsView.CanvasState(
+                segmentIndex: segment.index,
+                frame: paperContainer.convert(canvas.frame, to: view),
+                isLoaded: segment.isLoaded,
+                acceptsInput: canvas.isUserInteractionEnabled
+            )
+        }
+        .sorted { $0.segmentIndex < $1.segmentIndex }
+
+        overlay.update(states: states, totalHeight: view.bounds.height)
     }
 
     private func install(segment: NotebookEngine.LiveSegment, into canvas: SegmentCanvasView) {
@@ -476,6 +527,7 @@ final class NotebookHostController: UIViewController {
         pencilInteraction?.toolState = toolState
         pencilInteraction?.settings = settings
         syncScrollGesture()
+        refreshDiagnostics()
 
         let tool = toolState.resolvedTool(isDark: appearance.isDark)
         let shape = ToolResolver(
@@ -568,7 +620,23 @@ final class NotebookHostController: UIViewController {
         if let focusedCanvas = liveCanvases.values.first(where: { $0.isFirstResponder }) {
             return focusedCanvas.undoManager
         }
-        return liveCanvases.values.first?.undoManager ?? undoManager
+        // Nothing has focus, so fall back to the page the reader last wrote
+        // on. This used to be `liveCanvases.values.first`, and `liveCanvases`
+        // is a Dictionary — whose `values` have no defined order. Undo went to
+        // an arbitrary one of the three live pages, so it could take back a
+        // stroke on a page the reader was not even looking at, and take back
+        // nothing on the one they were.
+        if let id = lastWrittenSegmentID, let canvas = liveCanvases[id] {
+            return canvas.undoManager
+        }
+        // Still nothing written this session: the page nearest the middle of
+        // the viewport is the one the reader is looking at, and unlike
+        // dictionary order it is the same answer every time.
+        let centre = currentGlobalY() + viewportHeightUnits() / 2
+        let nearest = liveCanvases.values.min { a, b in
+            abs(a.frame.midY - centre) < abs(b.frame.midY - centre)
+        }
+        return nearest?.undoManager ?? undoManager
     }
 
     // MARK: - Zoom
@@ -623,6 +691,7 @@ final class NotebookHostController: UIViewController {
     // MARK: - Viewport reporting
 
     private func publishViewport() {
+        refreshDiagnostics()
         let top = currentGlobalY()
         let height = viewportHeightUnits()
         let sheet = sheetFrame
@@ -674,6 +743,7 @@ extension NotebookHostController: UIGestureRecognizerDelegate {
 extension NotebookHostController: SegmentCanvasDelegate {
 
     func segmentCanvas(_ canvas: SegmentCanvasView, didBeginWriting segmentID: UUID) {
+        lastWrittenSegmentID = segmentID
         engine.writingBegan(inSegment: segmentID)
     }
 
