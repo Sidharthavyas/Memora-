@@ -113,7 +113,18 @@ struct NotebookView: View {
         }
         .background(tokens.paper.ignoresSafeArea())
         .sheet(item: $activeMarker) { marker in
-            DetectionSheet(marker: marker)
+            if marker.kind == .manual, let noteID = marker.noteID {
+                // Nothing was detected here, so there is no detection to show
+                // options for — only the reader's own words, and the question
+                // of what to do with them.
+                AddTaskSheet(
+                    noteID: noteID,
+                    initialText: marker.title,
+                    markerID: marker.id
+                )
+            } else {
+                DetectionSheet(marker: marker)
+            }
         }
         .onChange(of: engine.isWriting) { _, writing in
             // The interface gets out of the way while the pen is down and
@@ -274,12 +285,12 @@ struct MarginMarkerChip: View {
         Button(action: action) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(marker.kind == .unrecognised ? tokens.ink3 : tokens.blue)
+                    .fill(isQuiet ? tokens.ink3 : tokens.blue)
                     .frame(width: 6, height: 6)
                 Text(marker.kind.label)
                     .font(MemoraFont.caption)
                     .fontWeight(.semibold)
-                    .foregroundStyle(marker.kind == .unrecognised ? tokens.ink2 : tokens.blue)
+                    .foregroundStyle(isQuiet ? tokens.ink2 : tokens.blue)
             }
             .padding(.leading, 8)
             .padding(.trailing, 11)
@@ -287,8 +298,18 @@ struct MarginMarkerChip: View {
             .glassCapsule(.g2, interactive: true)
         }
         .buttonStyle(ToolButtonStyle())
-        .accessibilityLabel("\(marker.kind.label) detected: \(marker.title)")
-        .accessibilityHint("Opens options for this detection")
+        .accessibilityLabel(isQuiet && marker.kind == .manual
+                            ? "Add as task: \(marker.title)"
+                            : "\(marker.kind.label) detected: \(marker.title)")
+        .accessibilityHint(marker.kind == .manual
+                           ? "Turn this writing into a task, reminder or calendar event"
+                           : "Opens options for this detection")
+    }
+
+    /// Memora found something, versus Memora offering to be told. The second
+    /// is not a claim about the page and should not carry a claim's colour.
+    private var isQuiet: Bool {
+        marker.kind == .unrecognised || marker.kind == .manual
     }
 }
 

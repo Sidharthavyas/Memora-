@@ -659,6 +659,15 @@ final class NotebookEngine {
                 // 5. Ask the backend for an interpretation. Never blocking,
                 //    never required, never on the writing path.
                 if !text.isEmpty { await intelligence.enqueue(noteID: noteID) }
+
+                // 6. Writing that read cleanly and yielded nothing still gets
+                //    a door. The store decides whether one is warranted — it
+                //    is the only thing that can see whether step 4 or an
+                //    earlier backend reply already left a task here — and it
+                //    keeps at most one open in the notebook at a time.
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    await store.markNoteActionable(noteID: noteID, location: location)
+                }
             } else {
                 carriedAnchor = nil
             }

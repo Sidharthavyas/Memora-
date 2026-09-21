@@ -64,6 +64,11 @@ actor RecognitionCoordinator {
         )
         if let cached = cache[key] { return cached }
 
+        // Cancelled before it ever started: don't take a place in the queue
+        // just to be thrown away at the front of it. A queued request holds
+        // its whole `PKDrawing` while it waits.
+        guard !Task.isCancelled else { return .empty(engine: .none) }
+
         await acquireSlot()
         defer { releaseSlot() }
 
@@ -91,6 +96,10 @@ actor RecognitionCoordinator {
 
     // MARK: - Concurrency gate
 
+    /// Takes a place, waiting for one if the gate is full.
+    ///
+    /// A waiter does *not* count itself in on the way out of the queue. The
+    /// slot it wakes up holding was never given back — see `releaseSlot`.
     private func acquireSlot() async {
         if inFlight < maxConcurrent {
             inFlight += 1
@@ -99,14 +108,26 @@ actor RecognitionCoordinator {
         await withCheckedContinuation { continuation in
             waiters.append(continuation)
         }
-        inFlight += 1
     }
 
+    /// Gives the place back, or hands it straight to whoever is waiting.
+    ///
+    /// The handover is the point. This used to decrement `inFlight` and then
+    /// resume a waiter that incremented it again once it got scheduled, which
+    /// left a window — however brief — where the gate looked like it had a
+    /// free place. Anything arriving in that window took it *as well as* the
+    /// waiter, and the cap this actor exists to enforce was quietly exceeded:
+    /// one more concurrent Vision request, holding one more rendered page of
+    /// ink (a full-size region is several megabytes of grayscale), competing
+    /// with the pen for exactly the memory and GPU this gate is here to
+    /// protect. Transferring the place instead means it is never free and the
+    /// count never moves, so there is no window to race.
     private func releaseSlot() {
-        inFlight = max(0, inFlight - 1)
-        if !waiters.isEmpty, inFlight < maxConcurrent {
+        if !waiters.isEmpty {
             let next = waiters.removeFirst()
             next.resume()
+            return
         }
+        inFlight = max(0, inFlight - 1)
     }
 }

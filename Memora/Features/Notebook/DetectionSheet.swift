@@ -167,7 +167,11 @@ struct DetectionSheet: View {
         case .reminder:
             // A dated task. Reminders is what it asked for; the calendar is
             // what makes the time itself visible, and both are one tap away.
-            if sourceTask?.isInReminders != true { offered.append(reminder) }
+            // Reminders is only offered when there is a time to be reminded
+            // at — it attaches no alarm without one.
+            if sourceTask?.isInReminders != true, sourceTask?.dueDate != nil {
+                offered.append(reminder)
+            }
             if sourceTask?.isInCalendar != true, sourceTask?.dueDate != nil {
                 offered.append(Choice(id: "calendar", title: "Add to Apple Calendar", perform: addTaskToCalendar))
             }
@@ -175,7 +179,9 @@ struct DetectionSheet: View {
 
         default:
             offered.append(task)
-            if sourceTask?.isInReminders != true { offered.append(reminder) }
+            if sourceTask?.isInReminders != true, sourceTask?.dueDate != nil {
+                offered.append(reminder)
+            }
             if sourceTask?.dueDate != nil, sourceTask?.isInCalendar != true {
                 offered.append(Choice(id: "calendar", title: "Add to Apple Calendar", perform: addTaskToCalendar))
             }

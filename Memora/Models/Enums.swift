@@ -64,6 +64,16 @@ enum DetectionKind: String, Codable, CaseIterable, Sendable {
     case importantPoint
     case unrecognised
 
+    /// Writing Memora read perfectly well and found nothing actionable in.
+    ///
+    /// The extractor is deliberately shy — "Sam finished breakfast" opens
+    /// with a verb and is not a task — so a real errand written plainly can
+    /// still produce no task, no date and therefore no glyph, leaving the
+    /// reader with nothing on the page to tap. This is the offer that closes
+    /// that gap. It infers nothing: it only carries the reader's own words
+    /// into the same confirmation every detected item goes through.
+    case manual
+
     var label: String {
         switch self {
         case .task:           return "Task"
@@ -74,6 +84,7 @@ enum DetectionKind: String, Codable, CaseIterable, Sendable {
         case .project:        return "Project"
         case .importantPoint: return "Important"
         case .unrecognised:   return "Not recognised"
+        case .manual:         return "Add as task"
         }
     }
 }

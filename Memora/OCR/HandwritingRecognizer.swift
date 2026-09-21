@@ -171,12 +171,17 @@ actor HandwritingRecognizer {
     /// long as Vision supports it. Asking for an unsupported language throws,
     /// so the list is filtered against what this OS build can do.
     private static let preferredLanguages: [String] = {
-        let supported = Set(
-            (try? VNRecognizeTextRequest.supportedRecognitionLanguages(
-                for: .accurate,
-                revision: VNRecognizeTextRequestRevision3
-            )) ?? ["en-US"]
-        )
+        // Asked of a request configured exactly like the one that will run.
+        //
+        // This used to call the class method and pin it to revision 3, while
+        // the request in `performRequest` sets no revision and therefore uses
+        // whatever the OS considers newest. Two different revisions can
+        // support two different language sets, so the filter below was capable
+        // of removing a language the recogniser would actually have accepted.
+        // Asking the instance removes both the mismatch and the deprecation.
+        let probe = VNRecognizeTextRequest()
+        probe.recognitionLevel = .accurate
+        let supported = Set((try? probe.supportedRecognitionLanguages()) ?? ["en-US"])
         var wanted = ["en-US"]
         for language in Locale.preferredLanguages.prefix(3) where !wanted.contains(language) {
             wanted.append(language)
