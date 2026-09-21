@@ -38,18 +38,30 @@ actor NotebookStore {
         let typedTextStyle: TypedTextStyle
         let hasContent: Bool
 
+        /// Whether this write carries an authoritative drawing.
+        ///
+        /// It does not when the segment's ink has not been read off disk yet.
+        /// A live segment starts with an empty placeholder `PKDrawing` and
+        /// fills in when the archived one arrives; anything that saves in
+        /// between is holding a blank, and `nil` here means "leave the stored
+        /// ink alone" rather than "this page is empty". The difference is a
+        /// page of handwriting.
+        let writesDrawing: Bool
+
         init(
             id: UUID,
             drawingData: Data?,
             typedText: String,
             typedTextStyle: TypedTextStyle = .default,
-            hasContent: Bool
+            hasContent: Bool,
+            writesDrawing: Bool = true
         ) {
             self.id = id
             self.drawingData = drawingData
             self.typedText = typedText
             self.typedTextStyle = typedTextStyle
             self.hasContent = hasContent
+            self.writesDrawing = writesDrawing
         }
     }
 
@@ -269,10 +281,17 @@ actor NotebookStore {
                 Log.error(Log.store, "missing notebook segment while saving \(Log.tag(id))")
                 continue
             }
-            segment.drawingData = write.drawingData
+            if write.writesDrawing {
+                segment.drawingData = write.drawingData
+                segment.hasContent = write.hasContent
+            } else {
+                // No authoritative drawing in hand. Save the typed text and
+                // keep whatever ink is already on disk — the caller has a
+                // blank placeholder, not an empty page.
+                segment.hasContent = write.hasContent || segment.drawingData != nil
+            }
             segment.typedText = write.typedText
             segment.typedTextStyle = write.typedTextStyle
-            segment.hasContent = write.hasContent
             segment.updatedAt = .now
             segment.document?.updatedAt = .now
             writtenCount += 1

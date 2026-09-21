@@ -161,7 +161,16 @@ final class NotebookEngine {
                         id: $0.id,
                         index: $0.index,
                         typedText: $0.typedText,
-                        typedTextStyle: $0.typedTextStyle
+                        typedTextStyle: $0.typedTextStyle,
+                        // A segment with nothing stored has nothing to wait
+                        // for. This used to start every page — including the
+                        // blank ones — as "not loaded", and the host locks the
+                        // canvas until a page loads, so the pen did nothing on
+                        // a fresh page until a disk read for data that was
+                        // never there came back. Blank pages are exactly where
+                        // new writing goes, so that was the dead spot the
+                        // reader hit most.
+                        isLoaded: !$0.hasContent
                     )
                 }
         }
@@ -213,11 +222,17 @@ final class NotebookEngine {
             DrawingCodec.decode(data)
         }.value
 
-        // The host keeps an unloaded canvas non-editable, but recheck after
-        // suspension as a final data-safety guard. Never let an older archived
-        // snapshot overwrite a live drawing that became loaded/dirty while I/O
-        // was in flight.
-        guard !segment.isLoaded, !segment.isDirty else { return }
+        // Recheck after suspension: another load may have won the race.
+        //
+        // This deliberately does *not* bail on `isDirty`. A segment can be
+        // dirty without its drawing having changed — typing marks it, and the
+        // keyboard layer is live while the canvas is still locked — and
+        // refusing to finish here left `isLoaded` false forever. The host
+        // gates Pencil input on that flag, so the page stayed silently deaf to
+        // the pen for the rest of the session with nothing on screen to say
+        // why. The drawing itself cannot have changed while unloaded, because
+        // that is precisely when the canvas will not accept a stroke.
+        guard !segment.isLoaded else { return }
         segment.drawing = drawing
         segment.isLoaded = true
     }
@@ -442,8 +457,29 @@ final class NotebookEngine {
         var payloads: [NotebookStore.SegmentWrite] = []
         for id in ids {
             guard let segment = segment(withID: id) else { continue }
-            let drawing = segment.drawing
             let typed = segment.typedText
+            let hasTyping = !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+            // A segment can be dirty before its ink has arrived: the keyboard
+            // layer is live while the canvas is still locked, so typing marks
+            // the segment long before `loadInk` lands. Its `drawing` is the
+            // empty stand-in, and encoding that would write nothing over the
+            // page of handwriting already on disk — the only copy of it.
+            guard segment.isLoaded else {
+                payloads.append(
+                    NotebookStore.SegmentWrite(
+                        id: id,
+                        drawingData: nil,
+                        typedText: typed,
+                        typedTextStyle: segment.typedTextStyle,
+                        hasContent: hasTyping,
+                        writesDrawing: false
+                    )
+                )
+                continue
+            }
+
+            let drawing = segment.drawing
             let data = await Task.detached(priority: .utility) {
                 DrawingCodec.encode(drawing)
             }.value
@@ -453,7 +489,7 @@ final class NotebookEngine {
                     drawingData: data,
                     typedText: typed,
                     typedTextStyle: segment.typedTextStyle,
-                    hasContent: data != nil || !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    hasContent: data != nil || hasTyping
                 )
             )
         }
