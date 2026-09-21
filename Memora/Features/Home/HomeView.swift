@@ -29,6 +29,7 @@ struct HomeView: View {
     @Environment(\.notebookStore) private var store
     @Environment(\.toastCenter) private var toast
     @Environment(\.calendarService) private var calendarService
+    @Environment(\.reminderService) private var reminderService
     @Environment(\.notificationService) private var notificationService
     @Environment(\.appSettings) private var settings
     @Environment(\.weatherStore) private var weather
@@ -82,8 +83,8 @@ struct HomeView: View {
         .task { await loadContinueWriting() }
         .task { await weather.refreshIfStale() }
         .sheet(item: $calendarDraft) { draft in
-            CalendarConfirmationSheet(draft: draft) { savedDraft, identifier in
-                applyCalendarSave(savedDraft, identifier: identifier)
+            CalendarConfirmationSheet(draft: draft) { outcome in
+                applyCalendarSave(outcome)
             }
         }
         .sheet(item: $calendarBatch) { batch in
@@ -317,11 +318,33 @@ struct HomeView: View {
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(pagedTasks) { task in
-                            TaskRow(
-                                task: task,
-                                onToggle: { toggle(task) },
-                                onOpenNote: task.note.map { note in { navigator.openNote(note.id, from: .home) } }
-                            )
+                            VStack(alignment: .leading, spacing: 0) {
+                                TaskRow(
+                                    task: task,
+                                    onToggle: { toggle(task) },
+                                    onOpenNote: task.note.map { note in { navigator.openNote(note.id, from: .home) } },
+                                    showsSeparator: false
+                                )
+
+                                // Where the job can still go. Today's Tasks is
+                                // where the reader actually looks at their
+                                // tasks, and it was the one place that showed
+                                // them without offering to do anything with
+                                // them.
+                                FlowRow(spacing: 6) {
+                                    if !task.isInReminders {
+                                        taskAction("Remind me", icon: .bell) { remind(task) }
+                                    }
+                                    if !task.isInCalendar {
+                                        taskAction("Calendar", icon: .calendar) { addToCalendar(task) }
+                                    }
+                                }
+                                .padding(.leading, 34)
+                                .padding(.bottom, 13)
+                            }
+                            .overlay(alignment: .bottom) {
+                                Rectangle().fill(tokens.sep).frame(height: 0.5)
+                            }
                         }
 
                         // A long list pages rather than growing without end.
@@ -452,7 +475,67 @@ struct HomeView: View {
         calendarDraft = CalendarEventDraft(event: event)
     }
 
-    private func applyCalendarSave(_ draft: CalendarEventDraft, identifier: String) {
+    /// Offers a task to the calendar through the same confirmation sheet a
+    /// detected date goes through. Nothing is written until it is confirmed.
+    private func addToCalendar(_ task: NoteTask) {
+        calendarDraft = CalendarEventDraft(task: task)
+    }
+
+    private func remind(_ task: NoteTask) {
+        Task {
+            let result = await reminderService.add(title: task.text, due: task.dueDate, notes: nil)
+            switch result {
+            case .success(let identifier):
+                task.isInReminders = true
+                task.reminderIdentifier = identifier
+                if let due = task.dueDate {
+                    _ = await notificationService.schedule(taskID: task.id, title: task.text, at: due)
+                }
+                toast.show("Reminder set")
+            case .failure(let error):
+                toast.show(error.message)
+            }
+        }
+    }
+
+    private func taskAction(
+        _ title: String,
+        icon: MemoraIcon,
+        perform: @escaping () -> Void
+    ) -> some View {
+        Button(action: perform) {
+            HStack(spacing: 5) {
+                Glyph(icon, size: 11)
+                Text(title).font(MemoraFont.caption2).fontWeight(.medium)
+            }
+            .foregroundStyle(tokens.blue)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .glassCapsule(.g1, interactive: true)
+        }
+        .buttonStyle(ToolButtonStyle())
+        .accessibilityLabel(title)
+    }
+
+    private func applyCalendarSave(_ outcome: CalendarSaveOutcome) {
+        let draft = outcome.draft
+
+        // A task the reader put on the calendar stays a task, and records
+        // where it went so it is never offered there twice.
+        if let taskID = draft.sourceTaskID,
+           let task = openTasks.first(where: { $0.id == taskID }) {
+            task.dueDate = draft.startDate
+            task.dueHasTime = !draft.isAllDay
+            task.isInCalendar = true
+            task.calendarEventIdentifier = outcome.eventIdentifier
+            if let reminderIdentifier = outcome.reminderIdentifier {
+                task.isInReminders = true
+                task.reminderIdentifier = reminderIdentifier
+            }
+            toast.show(outcome.toastMessage)
+            return
+        }
+
         guard let sourceID = draft.sourceEventID,
               let event = events.first(where: { $0.id == sourceID }) else { return }
         event.title = draft.title
@@ -462,8 +545,13 @@ struct HomeView: View {
         event.location = draft.location.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         event.notes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         event.isInCalendar = true
-        event.calendarEventIdentifier = identifier
-        toast.show("Added to Calendar")
+        event.calendarEventIdentifier = outcome.eventIdentifier
+        event.alertMinutesBefore = draft.alert.minutesBefore
+        if let reminderIdentifier = outcome.reminderIdentifier {
+            event.isInReminders = true
+            event.reminderIdentifier = reminderIdentifier
+        }
+        toast.show(outcome.toastMessage)
     }
 
     private func addAll() {
@@ -472,11 +560,14 @@ struct HomeView: View {
         calendarBatch = CalendarBatchDraft(events: drafts)
     }
 
-    private func applyBatchCalendarSave(_ saved: [(sourceEventID: UUID, identifier: String)]) {
+    private func applyBatchCalendarSave(
+        _ saved: [(sourceEventID: UUID, identifier: String, alertMinutesBefore: Int?)]
+    ) {
         for result in saved {
             guard let event = events.first(where: { $0.id == result.sourceEventID }) else { continue }
             event.isInCalendar = true
             event.calendarEventIdentifier = result.identifier
+            event.alertMinutesBefore = result.alertMinutesBefore
         }
         toast.show(saved.count > 1 ? "\(saved.count) events added to Calendar"
                    : saved.count == 1 ? "Added to Calendar"

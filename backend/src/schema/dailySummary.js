@@ -58,8 +58,14 @@ const eventSchema = z.object({
   source_note_id: z.string().uuid().optional()
 });
 
+const noteTitleSchema = z.object({
+  note_id: z.string().uuid(),
+  title: z.string().min(1).max(72)
+});
+
 export const dailySummaryAnalysisSchema = z.object({
   summary: z.string().min(1).max(4_000),
+  note_titles: z.array(noteTitleSchema).max(300).optional().default([]),
   key_points: z.array(z.string().min(1).max(600)).max(30).optional().default([]),
   tasks: z.array(taskSchema).max(50).optional().default([]),
   events: z.array(eventSchema).max(50).optional().default([]),
@@ -75,6 +81,24 @@ export const dailySummaryResponseJsonSchema = {
   properties: {
     summary: { type: 'string' },
     key_points: { type: 'array', items: { type: 'string' } },
+    note_titles: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          note_id: {
+            type: 'string',
+            description: 'The exact noteId of one supplied note, copied verbatim.'
+          },
+          title: {
+            type: 'string',
+            description:
+              'A short name for that note in the writer\u2019s own words, at most six words and no trailing punctuation.'
+          }
+        },
+        required: ['note_id', 'title']
+      }
+    },
     tasks: {
       type: 'array',
       items: {
@@ -88,9 +112,12 @@ export const dailySummaryResponseJsonSchema = {
             description:
               'Full ISO-8601 instant with an explicit offset in the requested time zone, e.g. 2026-09-10T15:00:00+05:30. Never a bare calendar date.'
           },
-          source_note_id: { type: 'string' }
+          source_note_id: {
+            type: 'string',
+            description: 'The exact noteId of the supplied note this task came from, copied verbatim. Always present.'
+          }
         },
-        required: ['text']
+        required: ['text', 'source_note_id']
       }
     },
     events: {
@@ -109,9 +136,12 @@ export const dailySummaryResponseJsonSchema = {
           all_day: { type: 'boolean' },
           location: { type: 'string' },
           notes: { type: 'string' },
-          source_note_id: { type: 'string' }
+          source_note_id: {
+            type: 'string',
+            description: 'The exact noteId of the supplied note this event came from, copied verbatim. Always present.'
+          }
         },
-        required: ['title', 'start']
+        required: ['title', 'start', 'source_note_id']
       }
     },
     people: { type: 'array', items: { type: 'string' } },
@@ -123,6 +153,7 @@ export const dailySummaryResponseJsonSchema = {
   required: [
     'summary',
     'key_points',
+    'note_titles',
     'tasks',
     'events',
     'people',

@@ -80,8 +80,8 @@ struct CalendarScreen: View {
             dayDetail.padding(.top, 40)
         }
         .sheet(item: $calendarDraft) { draft in
-            CalendarConfirmationSheet(draft: draft) { savedDraft, identifier in
-                applyCalendarSave(savedDraft, identifier: identifier)
+            CalendarConfirmationSheet(draft: draft) { outcome in
+                applyCalendarSave(outcome)
             }
         }
     }
@@ -309,7 +309,8 @@ struct CalendarScreen: View {
         calendarDraft = CalendarEventDraft(event: event)
     }
 
-    private func applyCalendarSave(_ draft: CalendarEventDraft, identifier: String) {
+    private func applyCalendarSave(_ outcome: CalendarSaveOutcome) {
+        let draft = outcome.draft
         guard let sourceID = draft.sourceEventID,
               let event = events.first(where: { $0.id == sourceID }) else { return }
         event.title = draft.title
@@ -319,8 +320,13 @@ struct CalendarScreen: View {
         event.location = draft.location.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         event.notes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         event.isInCalendar = true
-        event.calendarEventIdentifier = identifier
-        toast.show("Added to Calendar")
+        event.calendarEventIdentifier = outcome.eventIdentifier
+        event.alertMinutesBefore = draft.alert.minutesBefore
+        if let reminderIdentifier = outcome.reminderIdentifier {
+            event.isInReminders = true
+            event.reminderIdentifier = reminderIdentifier
+        }
+        toast.show(outcome.toastMessage)
     }
 
 }

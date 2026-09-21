@@ -45,7 +45,7 @@ INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO
 // Permission strings. Each one says what the permission is actually for.
 INFOPLIST_KEY_NSCalendarsWriteOnlyAccessUsageDescription = Memora asks before adding anything. Allowing this lets it put dates you have written by hand onto your calendar.
 INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = After you choose Add, Memora uses Calendar access to show your writable calendars and save only the event you explicitly confirm.
-INFOPLIST_KEY_NSRemindersFullAccessUsageDescription = Allowing this lets Memora turn a task you have written into a reminder, after you confirm it.
+INFOPLIST_KEY_NSRemindersFullAccessUsageDescription = Allowing this lets Memora turn a task or a meeting you have written into a reminder, after you confirm it.
 INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = Memora shows the weather beside today's date. Your location is used only to look that up, only while the app is open, and is never stored or sent anywhere else.
 
 // Info.plist. Xcode generates most of it from the INFOPLIST_KEY_* settings

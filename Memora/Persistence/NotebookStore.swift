@@ -352,7 +352,12 @@ actor NotebookStore {
             note.recognisedText = recognisedText
             note.updatedAt = .now
             note.ocrStatus = recognisedText.isEmpty ? .unavailable : .completed
-            note.title = Self.derivedTitle(from: recognisedText, fallback: note.title)
+            // Re-titled only when the writing itself changed. This pass runs
+            // on every stroke, and re-deriving each time would both churn the
+            // title and overwrite a better one the summary had supplied.
+            if contentChanged {
+                note.title = Self.derivedTitle(from: recognisedText, fallback: note.title)
+            }
             // The segmentation pass gives us the complete *current* bounds
             // of this physical region. Keep the stable UUID, but replace the
             // address with those bounds rather than only growing an old
@@ -416,16 +421,123 @@ actor NotebookStore {
         return removedTaskIDs
     }
 
-    /// A title from the first line of recognised text. Titles are display-only:
-    /// nothing in the app identifies a note by its title.
+    /// A title read out of the note's own text. Display-only: nothing in the
+    /// app identifies a note by its title.
+    ///
+    /// The first line of a page is very often not what the page is about. A
+    /// notebook opens with a datestamp, a page number, a dash, a "Notes:", or
+    /// half a word the recogniser clipped — and taking any of those literally
+    /// fills Recent Notes with entries called "12 Sept" and "-". So this looks
+    /// for the first line that actually names something, tidies off the marks
+    /// that are page furniture rather than words, and cuts at a word boundary
+    /// instead of mid-syllable.
+    ///
+    /// It deliberately does not rewrite the reader's words. "alwaysON" stays
+    /// "alwaysON"; the only change to the text itself is a capital letter at
+    /// the front.
     static func derivedTitle(from text: String, fallback: String) -> String {
-        let firstLine = text
+        let lines = text
             .split(separator: "\n", omittingEmptySubsequences: true)
-            .first?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !firstLine.isEmpty else { return fallback }
-        let clipped = firstLine.count > 48 ? String(firstLine.prefix(48)) + "…" : firstLine
-        return clipped
+            .map { titleLine(from: String($0)) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return fallback }
+
+        // The first line that names something. Falling back to the first line
+        // at all matters: a note whose every line is a date is still better
+        // titled by that date than by "Untitled".
+        let chosen = lines.first(where: namesSomething) ?? lines[0]
+        return clipTitle(sentence(of: chosen))
+    }
+
+    /// The longest title worth showing on a card. Past this a title stops
+    /// being a name and starts being the note.
+    private static let maxTitleLength = 48
+
+    /// One line with the marks that are page furniture taken off.
+    private static func titleLine(from raw: String) -> String {
+        var body = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Bullets, dashes, checkboxes and quote carets, however many deep.
+        let leaders = ["- [ ]", "- [x]", "[ ]", "[x]", "[]", "☐", "☑", "✓",
+                       "•", "◦", "‣", "*", "–", "—", "-", "+", ">", "#"]
+        var didStrip = true
+        while didStrip {
+            didStrip = false
+            for leader in leaders where body.lowercased().hasPrefix(leader) {
+                body = String(body.dropFirst(leader.count)).trimmingCharacters(in: .whitespaces)
+                didStrip = true
+                break
+            }
+        }
+
+        // Labels that introduce the content without being any of it.
+        for prefix in ["notes:", "note:", "todo:", "to do:", "to-do:", "task:",
+                       "tasks:", "action:", "agenda:", "re:", "subject:"]
+        where body.lowercased().hasPrefix(prefix) {
+            body = String(body.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            break
+        }
+
+        return body
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " -–—,:;·@.…"))
+    }
+
+    /// Lines that are only page furniture — a datestamp, a page number, a
+    /// clock time, a single stray letter — name nothing and make poor titles.
+    private static let titleFurniture = try? NSRegularExpression(
+        pattern: "^(?:page\\s*)?\\d{1,4}$"
+            + "|^(?:mon|tue|tues|wed|weds|thu|thur|thurs|fri|sat|sun)(?:day)?$"
+            + "|^(?:today|tonight|tomorrow|yesterday|morning|afternoon|evening|night)$"
+            + "|^\\d{1,2}\\s*[:.]\\s*\\d{2}\\s*(?:am|pm)?$"
+            + "|^\\d{1,2}\\s*(?:am|pm)$"
+            + "|^\\d{1,2}[/.-]\\d{1,2}(?:[/.-]\\d{2,4})?$"
+            + "|^\\d{1,2}(?:st|nd|rd|th)?\\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\.?$"
+            + "|^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?$",
+        options: [.caseInsensitive]
+    )
+
+    /// Whether a line names something rather than locating the page in time.
+    private static func namesSomething(_ line: String) -> Bool {
+        // Two letters is the floor: "OS" is a name, "O" is a slip of the pen.
+        guard line.count >= 3, line.filter(\.isLetter).count >= 2 else { return false }
+        guard let titleFurniture else { return true }
+        let ns = line as NSString
+        return titleFurniture.firstMatch(
+            in: line,
+            options: [],
+            range: NSRange(location: 0, length: ns.length)
+        ) == nil
+    }
+
+    /// The first sentence of a line, when the reader wrote a paragraph on one
+    /// line and the whole of it would be the title.
+    private static func sentence(of line: String) -> String {
+        guard line.count > maxTitleLength else { return line }
+        let enders = CharacterSet(charactersIn: ".?!;")
+        guard let end = line.unicodeScalars.firstIndex(where: { enders.contains($0) }) else {
+            return line
+        }
+        let head = String(line[line.startIndex..<end]).trimmingCharacters(in: .whitespaces)
+        // A sentence that stops after two words is an abbreviation, not an end.
+        return head.count >= 12 ? head : line
+    }
+
+    /// Cuts to length at a word boundary, and gives the title a capital.
+    private static func clipTitle(_ text: String) -> String {
+        let capitalised = text.first.map { String($0).uppercased() + text.dropFirst() } ?? text
+        guard capitalised.count > maxTitleLength else { return capitalised }
+
+        let limit = capitalised.index(capitalised.startIndex, offsetBy: maxTitleLength)
+        let head = capitalised[capitalised.startIndex..<limit]
+        // Prefer the last whole word, unless that throws most of it away.
+        if let space = head.lastIndex(of: " "), head.distance(from: head.startIndex, to: space) > maxTitleLength / 2 {
+            return String(head[head.startIndex..<space])
+                .trimmingCharacters(in: CharacterSet(charactersIn: " -–—,:;·")) + "…"
+        }
+        return String(head) + "…"
     }
 
     func noteDescriptor(id: UUID) -> NoteSnapshot? {
@@ -608,7 +720,9 @@ actor NotebookStore {
         note.lastAnalyzedAt = .now
         note.lastAnalyzedTextHash = result.sourceTextHash
         note.updatedAt = .now
-        if let title = result.title, !title.isEmpty { note.title = title }
+        if let title = Self.acceptableIntelligentTitle(result.title) {
+            note.title = title
+        }
 
         // Tasks — matched on text so re-analysis does not duplicate them or
         // undo user state. Suggestions that disappear from a newer analysis
@@ -1045,11 +1159,34 @@ actor NotebookStore {
         let allNotes = (try? modelContext.fetch(FetchDescriptor<Note>())) ?? []
         let notesByID = Dictionary(uniqueKeysWithValues: allNotes.map { ($0.id, $0) })
 
+        // Titles.
+        //
+        // The first line of the writing is a fair guess at what a note is
+        // called and often a poor one — it is whatever the reader's pen
+        // happened to start with. The day's summary has read the whole note
+        // and can name it, so when it offers a name for a note it was
+        // actually given, that name wins.
+        for title in result.noteTitles {
+            guard result.sourceNoteIDs.contains(title.noteID),
+                  let note = notesByID[title.noteID],
+                  let accepted = Self.acceptableIntelligentTitle(title.title) else { continue }
+            guard note.title != accepted else { continue }
+            note.title = accepted
+        }
+
+        // The notes this summary was actually built from, in writing order.
+        let dayNotes = result.sourceNoteIDs
+            .compactMap { notesByID[$0] }
+            .sorted { $0.createdAt < $1.createdAt }
+
         var incomingTaskKeys = Set<String>()
         for task in result.tasks {
-            guard let sourceID = task.sourceNoteID,
-                  result.sourceNoteIDs.contains(sourceID),
-                  let note = notesByID[sourceID] else { continue }
+            guard let note = Self.attribute(
+                task.text,
+                declared: task.sourceNoteID,
+                among: dayNotes
+            ) else { continue }
+            let sourceID = note.id
             let key = "\(sourceID.uuidString):\(task.text.lowercased())"
             incomingTaskKeys.insert(key)
 
@@ -1060,6 +1197,21 @@ actor NotebookStore {
                 model = existing
                 model.priority = task.priority
                 if !model.isInReminders { model.dueDate = task.dueDate }
+            } else if let local = (note.tasks ?? []).first(where: {
+                $0.isLocallyExtracted
+                    && !$0.isUserCreated
+                    && !$0.isInReminders
+                    && !$0.isDone
+                    && Self.describesTheSameThing($0.text, task.text)
+            }) {
+                // Same task, better words. The model reliably turns
+                // "call proya" into "Call Priya"; it is the on-device pass
+                // that reliably turned "tom orrow" back into a due date, so
+                // a date the model did not find is kept rather than cleared.
+                model = local
+                model.text = task.text
+                model.priority = task.priority
+                if let incoming = task.dueDate { model.dueDate = incoming }
             } else {
                 model = NoteTask(
                     text: task.text,
@@ -1098,9 +1250,12 @@ actor NotebookStore {
 
         var incomingEventKeys = Set<String>()
         for event in result.events {
-            guard let sourceID = event.sourceNoteID,
-                  result.sourceNoteIDs.contains(sourceID),
-                  let note = notesByID[sourceID] else { continue }
+            guard let note = Self.attribute(
+                event.title,
+                declared: event.sourceNoteID,
+                among: dayNotes
+            ) else { continue }
+            let sourceID = note.id
             let minute = Int(event.startDate.timeIntervalSince1970 / 60)
             let key = "\(sourceID.uuidString):\(event.title.lowercased()):\(minute)"
             incomingEventKeys.insert(key)
@@ -1117,6 +1272,27 @@ actor NotebookStore {
                     model.location = event.location
                     model.notes = event.notes
                 }
+            } else if let local = (note.events ?? []).first(where: {
+                // The same appointment, read twice.
+                //
+                // On-device reading gets the *time* right from imperfect
+                // recognition — it repairs the date words itself — and gets
+                // the title wrong, because "meetwith nad" is what the page
+                // says. The model gets the title right and is worse at a
+                // mangled date. Matching on the instant rather than the words
+                // lets each contribute what it is good at, instead of the
+                // reader seeing "Meetwith nad" and "Meet with Nad" an hour
+                // apart in the same list.
+                $0.isLocallyExtracted
+                    && !$0.isInCalendar
+                    && abs($0.startDate.timeIntervalSince(event.startDate)) < 300
+            }) {
+                model = local
+                model.title = event.title
+                model.durationMinutes = event.durationMinutes
+                model.isAllDay = event.isAllDay
+                model.location = event.location ?? model.location
+                model.notes = event.notes ?? model.notes
             } else {
                 model = NoteEvent(
                     title: event.title,
@@ -1196,29 +1372,36 @@ actor NotebookStore {
             }) {
                 model = existing
                 model.priority = incoming.priority
-                // A due date the user has already turned into a reminder is
-                // theirs; re-reading the same sentence must not move it.
-                if !model.isInReminders { model.dueDate = incoming.dueDate }
+                // A due date the user has already turned into a reminder or a
+                // calendar entry is theirs; re-reading the same sentence must
+                // not move it.
+                if !model.isInReminders, !model.isInCalendar {
+                    model.dueDate = incoming.dueDate
+                    model.dueHasTime = incoming.dueHasTime
+                }
             } else {
                 model = NoteTask(
                     text: incoming.text,
                     priority: incoming.priority,
                     dueDate: incoming.dueDate,
+                    dueHasTime: incoming.dueHasTime,
                     isLocallyExtracted: true,
+                    referentTitle: incoming.referentTitle,
                     note: note
                 )
                 modelContext.insert(model)
             }
             // The note's own text still says this, whoever first created it.
             model.isLocallyExtracted = true
+            model.referentTitle = incoming.referentTitle
             keptTaskIDs.insert(model.id)
 
-            if let location, !incoming.mirrorsEvent, !model.isDone, !model.isInReminders {
+            if let location, !incoming.mirrorsEvent, !model.isDone,
+               !model.isInReminders, !model.isInCalendar {
                 addDetectionIfNeeded(
                     kind: incoming.dueDate == nil ? .task : .reminder,
                     title: model.text,
-                    subtitle: model.dueDate.map { "Looks like a task · \(Self.relative($0))" }
-                        ?? "Looks like a task",
+                    subtitle: Self.taskDetectionSubtitle(for: model),
                     location: location,
                     noteID: note.id,
                     relatedTaskID: model.id
@@ -1231,6 +1414,7 @@ actor NotebookStore {
             guard task.isLocallyExtracted,
                   !task.isUserCreated,
                   !task.isInReminders,
+                  !task.isInCalendar,
                   !task.isDone else { continue }
             deleteDetections(relatedTaskID: task.id)
             modelContext.delete(task)
@@ -1286,7 +1470,7 @@ actor NotebookStore {
         // Derived items are not the reader's writing, so this deliberately
         // does not touch `updatedAt`: reading a line must never reorder
         // Recent Notes.
-        note.lastExtractedTextHash = NoteAnalysis.hash(note.recognisedText)
+        note.lastExtractedTextHash = Self.extractionStamp(for: note.recognisedText)
 
         guard modelContext.hasChanges else { return true }
         return save("apply local extraction to \(Log.tag(noteID))")
@@ -1311,16 +1495,156 @@ actor NotebookStore {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .isEmpty
                 else { return false }
-                return note.lastExtractedTextHash != NoteAnalysis.hash(note.recognisedText)
+                return note.lastExtractedTextHash != Self.extractionStamp(for: note.recognisedText)
             }
             .map(NoteSnapshot.init)
+    }
+
+    /// What a note's text was last read as, and by which version of the
+    /// reader.
+    ///
+    /// Carrying the version is what lets a fixed extractor look again at
+    /// writing that has not changed. Without it the hash matches, the note is
+    /// considered done, and a task the old reader dated to the wrong day
+    /// stays wrong for as long as the note exists.
+    static func extractionStamp(for text: String) -> String {
+        "v\(NoteItemExtractor.version):\(NoteAnalysis.hash(text))"
+    }
+
+    /// Overwrites a note's extraction stamp. Tests only: it is how a notebook
+    /// left behind by an earlier reader is set up.
+    func stampExtraction(noteID: UUID, stamp: String) {
+        let descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
+        guard let note = try? modelContext.fetch(descriptor).first else { return }
+        note.lastExtractedTextHash = stamp
+        save("stamp extraction for \(Log.tag(noteID))")
+    }
+
+    /// Which note a summarised task or date came from.
+    ///
+    /// The model is asked to say outright, and usually does. When it does not
+    /// — or names a note that was not in the request — the item used to be
+    /// discarded in silence. That is the worst possible outcome: the summary
+    /// tells the reader they have a meeting on Thursday, and there is no Add
+    /// to Calendar button anywhere in the app, because the one record that
+    /// would have carried it was thrown away.
+    ///
+    /// So the declared note is preferred, then the only note there is, then
+    /// the note whose own writing shares the most words with the item. A
+    /// reasonable guess is offerable and correctable; nothing is neither.
+    static func attribute(_ text: String, declared: UUID?, among dayNotes: [Note]) -> Note? {
+        if let declared, let note = dayNotes.first(where: { $0.id == declared }) { return note }
+        guard !dayNotes.isEmpty else { return nil }
+        if dayNotes.count == 1 { return dayNotes[0] }
+
+        let wanted = matchableWords(text)
+        guard !wanted.isEmpty else { return nil }
+
+        var best: (note: Note, score: Int)?
+        for note in dayNotes {
+            let score = wanted.intersection(matchableWords(note.recognisedText)).count
+            guard score > 0, score > (best?.score ?? 0) else { continue }
+            best = (note, score)
+        }
+        // Nothing in the day's writing resembles it. Rather than lose it, it
+        // goes to the note the reader wrote first — every item stays reachable.
+        return best?.note ?? dayNotes[0]
+    }
+
+    /// Words long enough to mean something when matching an item to a note.
+    static func matchableWords(_ text: String) -> Set<String> {
+        Set(
+            text.lowercased()
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map(String.init)
+                .filter { $0.count > 2 }
+        )
+    }
+
+    /// What the margin glyph says under a detected task.
+    ///
+    /// A task whose time came from the line above it has to say so. "Looks
+    /// like a task · tomorrow 12:00" beside the words "remind me of that"
+    /// looks like the notebook inventing a time; naming what it was pointing
+    /// at is the difference between a guess and a reading.
+    static func taskDetectionSubtitle(for task: NoteTask) -> String {
+        guard let due = task.dueDate else { return "Looks like a task" }
+        guard let referent = task.referentTitle else {
+            return "Looks like a task · \(Self.relative(due))"
+        }
+        // When the line said nothing but "remind me of that", the task has
+        // already been given the name of the thing it meant, and repeating it
+        // here would just say the same words twice.
+        if task.text.caseInsensitiveCompare(referent) == .orderedSame {
+            return "A reminder you wrote · \(Self.relative(due))"
+        }
+        return "For \(referent) · \(Self.relative(due))"
+    }
+
+    /// A title from intelligence, or nil when what came back is not worth
+    /// putting on the card.
+    ///
+    /// The guard matters because a bad title is more visible than a bad
+    /// summary: it is the one line the reader sees in Recent Notes without
+    /// opening anything. A blank, a single character, or a model that has
+    /// answered with the whole note instead of a name for it all fall back to
+    /// the title read from the writing.
+    static func acceptableIntelligentTitle(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " -–—,:;·\"'"))
+        guard trimmed.count >= 3, trimmed.count <= 72 else { return nil }
+        guard trimmed.filter(\.isLetter).count >= 2 else { return nil }
+        // "Untitled" and friends are the model declining, politely.
+        let lowered = trimmed.lowercased()
+        guard lowered != "untitled", lowered != "note", lowered != "notes" else { return nil }
+        return trimmed.first.map { String($0).uppercased() + trimmed.dropFirst() } ?? trimmed
+    }
+
+    /// Whether two task texts are the same task written two ways.
+    ///
+    /// Strict on purpose: merging two genuinely different tasks loses one of
+    /// them, which is worse than showing a near-duplicate the reader can
+    /// delete. Requires three quarters of the characters to agree.
+    static func describesTheSameThing(_ a: String, _ b: String) -> Bool {
+        let first = Array(a.lowercased().filter { !$0.isWhitespace })
+        let second = Array(b.lowercased().filter { !$0.isWhitespace })
+        guard !first.isEmpty, !second.isEmpty else { return false }
+        // Wildly different lengths are different tasks, whatever the edits say.
+        guard Double(min(first.count, second.count)) / Double(max(first.count, second.count)) > 0.6 else {
+            return false
+        }
+
+        var previous = Array(0...second.count)
+        var current = [Int](repeating: 0, count: second.count + 1)
+        for i in 1...first.count {
+            current[0] = i
+            for j in 1...second.count {
+                current[j] = min(
+                    previous[j] + 1,
+                    current[j - 1] + 1,
+                    previous[j - 1] + (first[i - 1] == second[j - 1] ? 0 : 1)
+                )
+            }
+            swap(&previous, &current)
+        }
+        let similarity = 1 - Double(previous[second.count]) / Double(max(first.count, second.count))
+        return similarity >= 0.75
     }
 
     // MARK: - Detections
 
     /// Creates a local Memora task from a contextual detection without
     /// touching Reminders. Idempotent by note + case-insensitive text.
-    func addTaskFromDetection(noteID: UUID, text: String, dueDate: Date? = nil) -> UUID? {
+    func addTaskFromDetection(
+        noteID: UUID,
+        text: String,
+        dueDate: Date? = nil,
+        dueHasTime: Bool = false
+    ) -> UUID? {
         let noteDescriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
         guard let note = try? modelContext.fetch(noteDescriptor).first else { return nil }
         if let existing = (note.tasks ?? []).first(where: {
@@ -1328,7 +1652,13 @@ actor NotebookStore {
         }) {
             return existing.id
         }
-        let task = NoteTask(text: text, dueDate: dueDate, isUserCreated: true, note: note)
+        let task = NoteTask(
+            text: text,
+            dueDate: dueDate,
+            dueHasTime: dueHasTime,
+            isUserCreated: true,
+            note: note
+        )
         modelContext.insert(task)
         note.updatedAt = .now
         save("create task from detection")

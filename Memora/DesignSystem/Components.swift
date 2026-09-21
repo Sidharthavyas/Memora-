@@ -184,6 +184,11 @@ struct TaskRow: View {
     let onToggle: () -> Void
     var onOpenNote: (() -> Void)?
 
+    /// Off where the caller draws the hairline itself, because it is putting
+    /// the item's actions between this row and the next one and the rule
+    /// belongs under both.
+    var showsSeparator: Bool = true
+
     @Environment(\.tokens) private var tokens
     @Environment(\.memoraAppearance) private var appearance
 
@@ -231,7 +236,9 @@ struct TaskRow: View {
         .contentShape(Rectangle())
         .onTapGesture { onOpenNote?() }
         .overlay(alignment: .bottom) {
-            Rectangle().fill(tokens.sep).frame(height: 0.5)
+            if showsSeparator {
+                Rectangle().fill(tokens.sep).frame(height: 0.5)
+            }
         }
         .animation(MemoraMotion.spring(appearance), value: task.isDone)
         .accessibilityElement(children: .combine)
@@ -249,11 +256,23 @@ struct TaskRow: View {
         }
     }
 
+    /// Where this task stands, said in one line.
+    ///
+    /// A task the reader has filed somewhere and one that is still only a
+    /// suggestion look identical otherwise, which is exactly the doubt that
+    /// sends someone back to Reminders to check whether the tap worked.
     private var metaText: String {
+        var parts: [String] = []
         if let due = task.dueDate {
-            return "Due \(due.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)))"
+            parts.append("Due " + (task.dueHasTime
+                ? due.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).hour().minute())
+                : due.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated))))
+        } else {
+            parts.append("Written \(task.createdAt.memoraRelative)")
         }
-        return "Written \(task.createdAt.memoraRelative)"
+        if task.isInCalendar { parts.append("on your calendar") }
+        if task.isInReminders { parts.append("in Reminders") }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -264,6 +283,9 @@ struct TaskRow: View {
 struct EventRow: View {
     let event: NoteEvent
     var onTap: (() -> Void)?
+
+    /// See `TaskRow.showsSeparator`.
+    var showsSeparator: Bool = true
 
     @Environment(\.tokens) private var tokens
 
@@ -282,7 +304,7 @@ struct EventRow: View {
                 Text(event.title)
                     .font(MemoraFont.callout)
                     .foregroundStyle(tokens.ink)
-                Text(event.isInCalendar ? "On your calendar" : "Detected from your notebook")
+                Text(Self.status(of: event))
                     .font(MemoraFont.caption)
                     .foregroundStyle(tokens.ink3)
             }
@@ -293,11 +315,29 @@ struct EventRow: View {
         .contentShape(Rectangle())
         .onTapGesture { onTap?() }
         .overlay(alignment: .bottom) {
-            Rectangle().fill(tokens.sep).frame(height: 0.5)
+            if showsSeparator {
+                Rectangle().fill(tokens.sep).frame(height: 0.5)
+            }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(event.title), \(event.startDate.formatted(.dateTime.weekday(.wide).day().month(.wide).hour().minute()))")
+        .accessibilityLabel("\(event.title), \(event.startDate.formatted(.dateTime.weekday(.wide).day().month(.wide).hour().minute())). \(Self.status(of: event))")
     }
+
+    /// Where this date currently stands, said in one line.
+    ///
+    /// An event on the calendar with no alarm and an event that will actually
+    /// interrupt you at 11:30 look identical in a list, which is precisely the
+    /// confusion that sends people back to the Calendar app to check.
+    static func status(of event: NoteEvent) -> String {
+        guard event.isInCalendar else { return "Detected from your notebook" }
+        var parts = ["On your calendar"]
+        if let minutes = event.alertMinutesBefore {
+            parts.append(minutes == 0 ? "alerts at the time" : "alerts \(EventAlertLead(minutesBefore: minutes).label.lowercased())")
+        }
+        if event.isInReminders { parts.append("in Reminders") }
+        return parts.joined(separator: " · ")
+    }
+
 }
 
 // MARK: - Empty state

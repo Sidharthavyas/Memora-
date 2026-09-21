@@ -28,8 +28,10 @@ PRODUCT BEHAVIOR:
 - OCR may be imperfect; interpret conservatively.
 - summary should read like a concise reflection of the person's day, not like an AI chat response.
 - key_points are the few most useful concrete takeaways.
-- tasks are only genuine intended actions. If a task clearly comes from one supplied note, copy that exact noteId into source_note_id.
-- events require a supported date/time. If an event clearly comes from one supplied note, copy that exact noteId into source_note_id.
+- note_titles names each supplied note: copy its exact noteId into note_id, and give a short title of at most six words for what that note is about. Use the writer's own words and names wherever the note supplies them, no trailing punctuation, no quotation marks, and never the words "Note" or "Untitled". Prefer the subject over the date: a note reading "12 Sept 10am meeting with OS" is titled "Meeting with OS", not "12 Sept". Omit a note you cannot title from anything it actually says rather than inventing one.
+- tasks are only genuine intended actions. A single instruction the writer spread over several lines is ONE task, not one per line; join what the handwriting wrapped. Ordinary prose describing what happened is not a task.
+- events require a supported date/time.
+- every task and every event must carry source_note_id: the exact noteId of the supplied note it came from, copied verbatim. If it draws on more than one note, name the note that states it most directly. Never omit it and never invent an id.
 - every due_date and start must be a full ISO-8601 instant carrying an explicit offset for the requested time zone (2026-09-10T15:00:00+05:30). A bare calendar date is rejected; for an all_day event use 09:00 local.
 - people/projects/topics/important_points must be grounded in the supplied notes.
 - reflection may connect themes but must not invent motives or emotions.

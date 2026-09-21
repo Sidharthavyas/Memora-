@@ -81,6 +81,23 @@ struct DailySummaryResponse: Codable, Sendable {
     let topics: [String]
     let importantPoints: [String]
     let reflection: String
+    let noteTitles: [NoteTitleDTO]
+
+    /// A name for one of the notes that went into the day.
+    ///
+    /// Titles are the one piece of per-note language the combined request
+    /// still returns. It costs nothing extra — the model has already read
+    /// every note to write the summary — and it is what turns a card called
+    /// "12 Sept, 10 am -" into one called "Meeting with OS".
+    struct NoteTitleDTO: Codable, Sendable {
+        let noteId: String
+        let title: String
+
+        enum CodingKeys: String, CodingKey {
+            case title
+            case noteId = "note_id"
+        }
+    }
 
     struct TaskDTO: Codable, Sendable {
         let text: String
@@ -118,6 +135,7 @@ struct DailySummaryResponse: Codable, Sendable {
         case date, summary, tasks, events, people, projects, topics, reflection
         case keyPoints = "key_points"
         case importantPoints = "important_points"
+        case noteTitles = "note_titles"
     }
 
     init(from decoder: Decoder) throws {
@@ -133,6 +151,7 @@ struct DailySummaryResponse: Codable, Sendable {
         topics = try container.decodeIfPresent([String].self, forKey: .topics) ?? []
         importantPoints = try container.decodeIfPresent([String].self, forKey: .importantPoints) ?? []
         reflection = try container.decodeIfPresent(String.self, forKey: .reflection) ?? ""
+        noteTitles = try container.decodeIfPresent([NoteTitleDTO].self, forKey: .noteTitles) ?? []
     }
 }
 
@@ -149,9 +168,15 @@ struct DailySummaryResult: Sendable {
     let topics: [String]
     let importantPoints: [String]
     let reflection: String?
+    let noteTitles: [NoteTitle]
     let sourceContentHash: String
     let sourceContentRevision: Int
     let sourceNoteIDs: Set<UUID>
+
+    struct NoteTitle: Sendable {
+        let noteID: UUID
+        let title: String
+    }
 
     init(response: DailySummaryResponse, request: DailySummaryRequest) {
         let formatter = ISO8601DateFormatter()
@@ -171,6 +196,11 @@ struct DailySummaryResult: Sendable {
         self.topics = response.topics.cleaned(maxLength: 120)
         self.importantPoints = response.importantPoints.cleaned(maxLength: 600)
         self.reflection = response.reflection.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.noteTitles = response.noteTitles.compactMap { dto in
+            let title = dto.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, let id = UUID(uuidString: dto.noteId) else { return nil }
+            return NoteTitle(noteID: id, title: title)
+        }
         self.sourceContentHash = request.contentHash
         self.sourceContentRevision = request.contentRevision
         self.sourceNoteIDs = Set(request.notes.compactMap { UUID(uuidString: $0.noteId) })

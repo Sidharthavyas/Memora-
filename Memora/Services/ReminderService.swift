@@ -51,7 +51,17 @@ final class ReminderService {
 
     /// Creates a reminder. Returns its identifier so the task can record that
     /// it has already been filed.
-    func add(title: String, due: Date?, notes: String?) async -> Result<String, ReminderError> {
+    ///
+    /// `alertMinutesBefore` is how long before `due` the reminder should
+    /// speak up. For a task the reader wrote a time against, that is normally
+    /// nil — the time *is* the moment. For a meeting it is the whole point:
+    /// being told about a noon meeting at noon is being told too late.
+    func add(
+        title: String,
+        due: Date?,
+        notes: String?,
+        alertMinutesBefore: Int? = nil
+    ) async -> Result<String, ReminderError> {
         if !isAuthorized {
             let granted = await requestAccess()
             guard granted else { return .failure(.notPermitted) }
@@ -70,7 +80,9 @@ final class ReminderService {
                 [.year, .month, .day, .hour, .minute],
                 from: due
             )
-            reminder.addAlarm(EKAlarm(absoluteDate: due))
+            let alarmDate = alertMinutesBefore
+                .map { due.addingTimeInterval(TimeInterval(-$0 * 60)) } ?? due
+            reminder.addAlarm(EKAlarm(absoluteDate: alarmDate))
         }
 
         do {

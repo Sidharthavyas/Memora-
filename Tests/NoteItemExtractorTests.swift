@@ -99,9 +99,214 @@ final class NoteItemExtractorTests: XCTestCase {
     }
 
     func testOneRunawayPageCannotFillTheAside() {
-        let text = (1...40).map { "call person number \($0)" }.joined(separator: "\n")
+        // Zero-padded so no line is a prefix of another — otherwise the
+        // fragment guard absorbs "number 1" into "number 10" and this stops
+        // measuring the cap.
+        let text = (1...60)
+            .map { "call person number \(String(format: "%02d", $0))" }
+            .joined(separator: "\n")
         let result = NoteItemExtractor.extract(from: text)
         XCTAssertEqual(result.tasks.count, NoteItemExtractor.maxItemsPerKind)
+    }
+
+    func testAnOrdinaryLongToDoListIsNotCutOffAtEight() {
+        // The cap exists for a page of prose that trips the classifier, not
+        // for the thing people actually write. Twenty real jobs on one page
+        // used to reach the reader as the first eight, silently.
+        let jobs = [
+            "call the dentist", "book the flights", "pay the electricity bill",
+            "email Priya the deck", "renew the parking permit", "order more coffee",
+            "send the invoice", "water the plants", "collect the dry cleaning",
+            "confirm the venue", "print the handouts", "review the contract",
+            "update the spreadsheet", "cancel the old subscription",
+            "register for the conference", "reply to Daniel", "pack the charger",
+            "check the tyre pressure", "submit the expenses", "reschedule physio"
+        ]
+        let result = NoteItemExtractor.extract(from: jobs.joined(separator: "\n"))
+        XCTAssertEqual(result.tasks.count, jobs.count)
+    }
+
+    // MARK: - Reading writing that recognition nearly got right
+
+    /// Every string here is real output from the recogniser, captured by
+    /// running synthesised handwriting through the actual pipeline. The point
+    /// is that a date word missed by one character used to cost the reader the
+    /// whole date — silently.
+    func testDateWordsRecognitionNearlyGotRightAreRepaired() {
+        let cases: [(String, String)] = [
+            // Split in half by the recogniser.
+            ("call proya tom orrow", "tomorrow"),
+            // One wrong letter in a long word.
+            ("pay the electricbty blll frdday", "friday"),
+            ("call mum tonlght 8pm", "tonight"),
+            // A short one, rescued only because a number sits beside it.
+            ("dentlst 12 Cug 3pm", "aug")
+        ]
+        for (input, expected) in cases {
+            let repaired = NoteItemExtractor.repairDateWords(in: input).lowercased()
+            XCTAssertTrue(
+                repaired.contains(expected),
+                "\(input) -> \(repaired), expected to contain \(expected)"
+            )
+        }
+    }
+
+    /// The repair pass used to glue any two adjacent tokens together whenever
+    /// the result landed one edit from a date word. Every case here is a
+    /// silent wrong answer it produced — worse than no answer, because the
+    /// reader has no way to notice it happened.
+    func testTheDayOfTheMonthIsNeverSwallowedByTheRepairPass() {
+        let untouched = [
+            // "1 October" is one edit from "october". Joining it deleted the
+            // first of the month and dated the task to the wrong day.
+            "remind me to pay rent on 1 October",
+            "Book flight for 3 Nov",
+            "meeting on 5 May 2pm",
+            "pay 2 fri"
+        ]
+        for line in untouched {
+            XCTAssertEqual(
+                NoteItemExtractor.repairDateWords(in: line), line,
+                "the repair pass rewrote a written date"
+            )
+        }
+    }
+
+    func testTwoRealWordsAreNeverGluedIntoADate() {
+        // "to" + "pay" is one edit from "today". This turned "remind me to
+        // pay rent on 1 October" into a task due this morning, with the words
+        // "to pay" gone from its text.
+        let result = NoteItemExtractor.extract(from: "remind me to pay rent on 1 October")
+
+        XCTAssertEqual(result.tasks.count, 1)
+        XCTAssertEqual(result.tasks[0].text, "Remind me to pay rent")
+
+        let due = result.tasks[0].dueDate
+        XCTAssertNotNil(due)
+        if let due {
+            XCTAssertEqual(calendar.component(.month, from: due), 10, "not October")
+            XCTAssertEqual(calendar.component(.day, from: due), 1)
+        }
+    }
+
+    // MARK: - A date written on its own ruled line
+
+    func testADateOnItsOwnLineBelongsToTheWritingBesideIt() {
+        // Vision hands back one line per line of handwriting, and a reader
+        // who ran out of room mid-thought gets the date on one line and the
+        // thing it is about on the next. Read separately the date names
+        // nothing and is thrown away, and the reader gets neither.
+        for text in ["12 PM tomorrow\nmeet", "meet\n12 PM tomorrow"] {
+            let result = NoteItemExtractor.extract(from: text)
+            XCTAssertEqual(result.events.map(\.title), ["Meet"], "for \(text)")
+            XCTAssertEqual(result.events.first.map { calendar.component(.hour, from: $0.startDate) }, 12)
+        }
+    }
+
+    func testADateHeadingIsNotAbsorbedIntoTheListUnderIt() {
+        // The other half of the same rule: a date written as a heading over a
+        // list must not date the first item of the list.
+        let result = NoteItemExtractor.extract(
+            from: "Monday 21 September:\n- buy milk\n- call bank"
+        )
+        XCTAssertEqual(result.tasks.map(\.text), ["Buy milk", "Call bank"])
+        XCTAssertTrue(result.tasks.allSatisfy { $0.dueDate == nil })
+    }
+
+    // MARK: - Cues on word boundaries
+
+    func testACueThatEndsTheLineIsStillACue() {
+        // "meet" used to be looked for as "meet " — with a trailing space, to
+        // keep it from matching "meeting" — which could never match a line
+        // that ended on it. "12 PM tomorrow meet" reached the reader as
+        // nothing at all.
+        let result = NoteItemExtractor.extract(from: "12 PM tomorrow meet")
+        XCTAssertEqual(result.events.map(\.title), ["Meet"])
+    }
+
+    func testACueIsNotMatchedInsideALongerWord() {
+        // The word-boundary test has to cut both ways: "must" must not fire
+        // on "mustard".
+        XCTAssertTrue(NoteItemExtractor.extract(from: "the mustard was fine").isEmpty)
+    }
+
+    // MARK: - Whether a clock time was written
+
+    func testWhetherAClockTimeWasWrittenIsCarriedWithTheDueDate() {
+        // A due date on its own cannot be told apart from the notebook's own
+        // default hour, and the difference decides whether offering the task
+        // on the calendar produces an all-day entry or a 9 AM appointment the
+        // reader never asked for.
+        let timed = NoteItemExtractor.extract(from: "pick up laundry tomorrow 5pm")
+        XCTAssertEqual(timed.tasks.count, 1)
+        XCTAssertTrue(timed.tasks[0].dueHasTime)
+
+        let dayOnly = NoteItemExtractor.extract(from: "Call mom tomorrow")
+        XCTAssertEqual(dayOnly.tasks.count, 1)
+        XCTAssertFalse(dayOnly.tasks[0].dueHasTime)
+
+        let undated = NoteItemExtractor.extract(from: "Email Priya the revised deck")
+        XCTAssertEqual(undated.tasks.count, 1)
+        XCTAssertFalse(undated.tasks[0].dueHasTime)
+    }
+
+    func testAnEverydayDatedJobIsBothSomethingToDoAndSomethingAtATime() {
+        // "pick" was missing from the verbs the notebook knows, so this
+        // reached the reader as an appointment with nothing to tick off.
+        let result = NoteItemExtractor.extract(from: "pick up laundry tomorrow 5pm")
+        XCTAssertEqual(result.tasks.map(\.text), ["Pick up laundry"])
+        XCTAssertEqual(result.events.map(\.title), ["Pick up laundry"])
+    }
+
+    func testTheReadersOwnWordsAreNeverRewrittenIntoDates() {
+        // Each of these sits one edit from a date word and is a real English
+        // word the reader actually meant. Rewriting "the" to "tue" or "deck"
+        // to "dec" would put a date in a note that never had one.
+        let untouched = [
+            "review the Q3 deck tomorrow",
+            "big cup of coffee",
+            "made a note about the design",
+            "buy a new deck of cards",
+            "the notebook never ends"
+        ]
+        for line in untouched {
+            let repaired = NoteItemExtractor.repairDateWords(in: line)
+            let expected = line.replacingOccurrences(of: "tomorrow", with: "tomorrow")
+            XCTAssertEqual(
+                repaired, expected,
+                "the repair pass rewrote a line it should have left alone"
+            )
+        }
+    }
+
+    func testARepairedDateBecomesTheRightDueDate() {
+        let calendar = Calendar.current
+        let result = NoteItemExtractor.extract(from: "call proya tom orrow")
+
+        XCTAssertEqual(result.tasks.count, 1)
+        let due = try? XCTUnwrap(result.tasks.first?.dueDate)
+        XCTAssertNotNil(due, "a split date word still cost the task its due date")
+        if let due {
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: .now)!
+            XCTAssertTrue(calendar.isDate(due, inSameDayAs: tomorrow))
+        }
+        // And the broken word is not left sitting in the task's text.
+        XCTAssertFalse(result.tasks[0].text.lowercased().contains("orrow"))
+    }
+
+    func testARepairedMonthLandsOnTheRightDayRatherThanToday() {
+        let calendar = Calendar.current
+        let result = NoteItemExtractor.extract(from: "dentlst 12 Cug 3pm")
+
+        XCTAssertEqual(result.events.count, 1)
+        let start = try? XCTUnwrap(result.events.first?.startDate)
+        if let start {
+            // The failure this guards against is silent and worse than
+            // nothing: an unreadable month used to fall back to *today*.
+            XCTAssertEqual(calendar.component(.month, from: start), 8, "not August")
+            XCTAssertEqual(calendar.component(.day, from: start), 12)
+            XCTAssertEqual(calendar.component(.hour, from: start), 15)
+        }
     }
 
     // MARK: - Applying it to the notebook
@@ -267,6 +472,31 @@ final class NoteItemExtractorTests: XCTestCase {
         XCTAssertEqual(pending.map(\.id), [noteID])
     }
 
+    func testAnImprovedExtractorIsAllowedToReadTheNotebookAgain() async {
+        // The gap this closes: a fix to the reader used to be unable to reach
+        // writing that already existed. The text had not changed, so the note
+        // was considered read, and a task the old reader dated to the wrong
+        // day stayed wrong for as long as the note did — which is how it came
+        // to look as though only the cloud summary could find anything.
+        let (store, _, documentID, segmentID) = await makeStore()
+        let text = "Email Priya the revised deck"
+        let noteID = await note(in: store, documentID: documentID, segmentID: segmentID, text: text)
+
+        await store.applyLocalExtraction(NoteItemExtractor.extract(from: text), to: noteID)
+        var pending = await store.notesAwaitingLocalExtraction(documentID: documentID)
+        XCTAssertTrue(pending.isEmpty)
+
+        // What an earlier build of the extractor left behind: the same text,
+        // stamped by a reader that no longer exists.
+        await store.stampExtraction(noteID: noteID, stamp: "v1:" + NoteAnalysis.hash(text))
+
+        pending = await store.notesAwaitingLocalExtraction(documentID: documentID)
+        XCTAssertEqual(
+            pending.map(\.id), [noteID],
+            "a notebook read by an older extractor was never offered to the new one"
+        )
+    }
+
     func testADateTheReaderPutOnTheirCalendarIsNeverWithdrawn() async {
         let (store, container, documentID, segmentID) = await makeStore()
         let text = "Dinner with Sam on Friday at 8pm"
@@ -284,5 +514,335 @@ final class NoteItemExtractorTests: XCTestCase {
         let remaining = try! ModelContext(container).fetch(FetchDescriptor<NoteEvent>())
         XCTAssertEqual(remaining.count, 1)
         XCTAssertTrue(remaining[0].isInCalendar)
+    }
+
+    // MARK: - One thought, however many ruled lines it took
+
+    func testAnInstructionWrappedOverThreeLinesIsOneTask() {
+        // Exactly what Vision hands over for one sentence written across
+        // three ruled lines: three lines, and previously three tasks.
+        let result = NoteItemExtractor.extract(from: """
+        Send the quarterly deck to
+        the design team and
+        the finance leads
+        """)
+
+        XCTAssertEqual(result.tasks.count, 1, "one instruction became \(result.tasks.count) tasks")
+        XCTAssertEqual(result.tasks[0].text, "Send the quarterly deck to the design team and the finance leads")
+    }
+
+    func testABulletAlwaysStartsANewItemHoweverTheLineReads() {
+        let result = NoteItemExtractor.extract(from: """
+        - call the dentist
+        - book the flights
+        """)
+        XCTAssertEqual(result.tasks.count, 2)
+    }
+
+    func testASentenceThatEndedIsNotJoinedToTheNextOne() {
+        let result = NoteItemExtractor.extract(from: """
+        Call the dentist.
+        Book the flights.
+        """)
+        XCTAssertEqual(result.tasks.count, 2)
+    }
+
+    func testAReferenceOnItsOwnLineIsStillItsOwnItem() {
+        // "remind" opens a thought, so joining must not swallow it — this is
+        // the line the whole back-reference feature depends on.
+        XCTAssertEqual(
+            NoteItemExtractor.logicalLines(in: "Meeting with OS tomorrow 12 PM\nremind me of that"),
+            ["Meeting with OS tomorrow 12 PM", "remind me of that"]
+        )
+    }
+
+    func testUnrelatedLinesAreLeftAlone() {
+        XCTAssertEqual(
+            NoteItemExtractor.logicalLines(in: "buy milk\ncall Priya"),
+            ["buy milk", "call Priya"]
+        )
+    }
+
+    // MARK: - Prose is not a task list
+
+    func testAProseSentenceOpeningWithAVerbIsNotATask() {
+        // Opens with "take", which is an action verb, and is plainly a
+        // recollection rather than an instruction to self.
+        let result = NoteItemExtractor.extract(
+            from: "Take the seven o'clock train and you arrive before the others have even had breakfast"
+        )
+        XCTAssertTrue(result.tasks.isEmpty, "prose was read as a task: \(result.tasks.map(\.text))")
+    }
+
+    func testAShortImperativeIsStillATask() {
+        let result = NoteItemExtractor.extract(from: "send the deck to Priya")
+        XCTAssertEqual(result.tasks.count, 1)
+        XCTAssertEqual(result.tasks[0].text, "Send the deck to Priya")
+    }
+
+    func testAnExplicitCueCountsAtAnyLength() {
+        // The reader has said outright that this is a job, so length is not
+        // the app's business.
+        let result = NoteItemExtractor.extract(
+            from: "I need to go through every one of the supplier invoices before the auditors arrive next week"
+        )
+        XCTAssertEqual(result.tasks.count, 1)
+    }
+
+    func testAFragmentOfALongerTaskIsNotOfferedTwice() {
+        let result = NoteItemExtractor.extract(from: """
+        - send the deck
+        - send the deck to the design team
+        """)
+        XCTAssertEqual(result.tasks.count, 1)
+        XCTAssertEqual(result.tasks[0].text, "Send the deck to the design team")
+    }
+
+    // MARK: - Pointing back at something already written
+
+    func testARemindMeLineInheritsTheTimeOfTheLineAboveIt() {
+        let result = NoteItemExtractor.extract(from: """
+        Meeting with OS tomorrow 12 PM
+        remind me of that
+        """)
+
+        XCTAssertEqual(result.events.count, 1)
+        let meeting = result.events[0]
+
+        // Two lines, two items — the meeting and the reminder for it.
+        let reminder = result.tasks.first { !$0.mirrorsEvent }
+        XCTAssertNotNil(reminder, "the reminder line produced nothing")
+        // "Remind me of that" is useless in a list of reminders; the thing it
+        // was pointing at is the reminder the reader meant.
+        XCTAssertEqual(reminder?.text, "Meeting with OS")
+        XCTAssertEqual(reminder?.dueDate, meeting.startDate, "the reminder lost the meeting's time")
+        XCTAssertEqual(reminder?.referentTitle, "Meeting with OS")
+    }
+
+    func testAReferenceIsCarriedAcrossTheSplitBetweenTwoNotes() {
+        // Exactly what the page geometry does to these two lines when the
+        // reader leaves a gap between them: two separate notes, extracted
+        // one after the other.
+        let first = NoteItemExtractor.extract(from: "Meeting with OS tomorrow 12 PM")
+        let anchor = first.trailingAnchor
+        XCTAssertNotNil(anchor, "the dated note offered nothing to the writing below it")
+
+        let second = NoteItemExtractor.extract(from: "remind me of that", inheriting: anchor)
+        XCTAssertEqual(second.tasks.count, 1)
+        XCTAssertEqual(second.tasks[0].text, "Meeting with OS")
+        XCTAssertEqual(second.tasks[0].dueDate, first.events[0].startDate)
+    }
+
+    func testAReferenceWithNothingToPointAtKeepsTheReadersOwnWords() {
+        let result = NoteItemExtractor.extract(from: "remind me of that")
+
+        XCTAssertEqual(result.tasks.count, 1)
+        XCTAssertEqual(result.tasks[0].text, "Remind me of that")
+        XCTAssertNil(result.tasks[0].dueDate, "a time was invented out of nothing")
+        XCTAssertNil(result.tasks[0].referentTitle)
+    }
+
+    func testALineThatNamesItsOwnTimeIsNeverOverruledByTheOneAbove() {
+        let result = NoteItemExtractor.extract(from: """
+        Meeting with OS tomorrow 12 PM
+        remind me about that at 9 AM
+        """)
+
+        let reminder = result.tasks.first { $0.text.lowercased().contains("remind") }
+            ?? result.tasks.first { !$0.mirrorsEvent }
+        let hour = reminder?.dueDate.map { calendar.component(.hour, from: $0) }
+        XCTAssertEqual(hour, 9, "the reader's own time was replaced by the line above")
+    }
+
+    func testAnAnchorIsNotRelayedPastTheNoteThatUsedIt() {
+        // One hop only. A date at the top of a page must not attach itself to
+        // every line written under it for the rest of the page.
+        let anchor = NoteItemExtractor.Anchor(title: "Meeting with OS", date: .now, hasTime: true)
+        let result = NoteItemExtractor.extract(from: "remind me of that", inheriting: anchor)
+        XCTAssertNil(result.trailingAnchor, "an inherited date was passed further down the page")
+    }
+
+    func testAnOrdinarySentenceDoesNotCollectADateFromAboveIt() {
+        let result = NoteItemExtractor.extract(from: """
+        Meeting with OS tomorrow 12 PM
+        buy milk
+        """)
+
+        let milk = result.tasks.first { $0.text.lowercased().contains("milk") }
+        XCTAssertNotNil(milk)
+        XCTAssertNil(milk?.dueDate, "an unrelated line was given the meeting's time")
+    }
+
+    func testReferenceClassification() {
+        XCTAssertEqual(NoteItemExtractor.reference(in: "remind me of that"), .whole)
+        XCTAssertEqual(NoteItemExtractor.reference(in: "remind me"), .whole)
+        XCTAssertEqual(NoteItemExtractor.reference(in: "don't forget this"), .whole)
+        XCTAssertEqual(NoteItemExtractor.reference(in: "send the deck before that"), .qualified)
+        // A sentence that merely contains "this" is not a back-reference.
+        XCTAssertNil(NoteItemExtractor.reference(in: "this quarter was hard"))
+        XCTAssertNil(NoteItemExtractor.reference(in: "buy milk"))
+    }
+}
+
+// MARK: - When both passes read the same writing
+
+@MainActor
+final class LocalAndAIMergeTests: XCTestCase {
+
+    private var container: ModelContainer!
+    private var store: NotebookStore!
+    private var documentID: UUID!
+    private var segmentID: UUID!
+
+    override func setUp() async throws {
+        container = PersistenceController.makeInMemoryContainer()
+        store = NotebookStore(modelContainer: container)
+        documentID = await store.primaryDocumentID()
+        segmentID = await store.createSegments(documentID: documentID, startingAt: 0, count: 1)[0].id
+    }
+
+    override func tearDown() {
+        store = nil; container = nil; documentID = nil; segmentID = nil
+    }
+
+    func testTheSimilarityTestMergesRewordingsAndNotDifferentTasks() {
+        // The same task, cleaned up by the model.
+        XCTAssertTrue(NotebookStore.describesTheSameThing("Call proya", "Call Priya"))
+        XCTAssertTrue(NotebookStore.describesTheSameThing("Pay the electricbty blll", "Pay the electricity bill"))
+
+        // Genuinely different tasks must never be merged — merging loses one.
+        XCTAssertFalse(NotebookStore.describesTheSameThing("Call Priya", "Call Daniel"))
+        XCTAssertFalse(NotebookStore.describesTheSameThing("Buy milk", "Book the room"))
+        XCTAssertFalse(NotebookStore.describesTheSameThing("Pay rent", "Pay the electricity bill"))
+    }
+
+    func testAnAIReadingReplacesTheLocalOneRatherThanDuplicatingIt() async {
+        let text = "meetwith nad on 2 pm"
+        let noteID = await store.upsertNote(
+            documentID: documentID,
+            location: .init(documentID: documentID, segmentID: segmentID, offsetY: 300, height: 70),
+            recognisedText: text,
+            displayPage: 1
+        )!
+        await store.applyLocalExtraction(NoteItemExtractor.extract(from: text), to: noteID)
+
+        let context = ModelContext(container)
+        let localEvents = try! context.fetch(FetchDescriptor<NoteEvent>())
+        XCTAssertEqual(localEvents.count, 1)
+        let localStart = localEvents[0].startDate
+        XCTAssertTrue(localEvents[0].title.lowercased().contains("nad"))
+
+        // The model reads the same page and spells it properly. The request
+        // has to come from the store, because a Daily Summary result is only
+        // accepted when its content hash still matches the day on disk.
+        let pending = await store.dailySummaryRequest(for: .now)
+        let request = try! XCTUnwrap(pending)
+        let start = ISO8601DateFormatter().string(from: localStart.addingTimeInterval(90))
+        let response = try! JSONDecoder().decode(
+            DailySummaryResponse.self,
+            from: Data("""
+            {"schema_version":1,"date":"\(request.date)","summary":"A meeting.",
+             "key_points":[],"tasks":[],
+             "events":[{"title":"Meet with Nad","start":"\(start)",
+                        "source_note_id":"\(noteID.uuidString)"}],
+             "people":[],"projects":[],"topics":[],"important_points":[],"reflection":""}
+            """.utf8)
+        )
+        let applied = await store.applyDailySummary(
+            DailySummaryResult(response: response, request: request),
+            timeZone: .current
+        )
+        XCTAssertTrue(applied, "the summary was rejected before the merge could run")
+
+        let after = try! ModelContext(container).fetch(FetchDescriptor<NoteEvent>())
+        // One appointment, not two.
+        XCTAssertEqual(after.count, 1, "the reader would see the same meeting twice")
+        XCTAssertEqual(after[0].title, "Meet with Nad", "the better title did not win")
+    }
+
+    // MARK: - An item the model did not attribute
+
+    func testASummarisedTaskWithNoSourceNoteIsStillOfferedToTheReader() async {
+        // The model is asked to name the note a task came from and does not
+        // always do it. Discarding the task meant the summary could describe
+        // something the reader could then find nowhere and add to nothing.
+        let noteID = await store.upsertNote(
+            documentID: documentID,
+            location: .init(documentID: documentID, segmentID: segmentID, offsetY: 300, height: 70),
+            recognisedText: "spoke to the auditors about the supplier invoices",
+            displayPage: 1
+        )!
+
+        let pending = await store.dailySummaryRequest(for: .now)
+        let request = try! XCTUnwrap(pending)
+        let response = try! JSONDecoder().decode(
+            DailySummaryResponse.self,
+            from: Data("""
+            {"schema_version":1,"date":"\(request.date)","summary":"Invoices.",
+             "key_points":[],
+             "tasks":[{"text":"Go through the supplier invoices"}],
+             "events":[],
+             "people":[],"projects":[],"topics":[],"important_points":[],"reflection":""}
+            """.utf8)
+        )
+        let applied = await store.applyDailySummary(
+            DailySummaryResult(response: response, request: request),
+            timeZone: .current
+        )
+        XCTAssertTrue(applied, "the summary was rejected before the merge could run")
+
+        let tasks = try! ModelContext(container).fetch(FetchDescriptor<NoteTask>())
+        XCTAssertEqual(tasks.count, 1, "the task was dropped for want of a source note")
+        XCTAssertEqual(tasks[0].text, "Go through the supplier invoices")
+        XCTAssertEqual(tasks[0].note?.id, noteID, "the task was not attached to the writing it came from")
+    }
+
+    func testAnUnattributedDateStillReachesTheCalendarSuggestions() async {
+        _ = await store.upsertNote(
+            documentID: documentID,
+            location: .init(documentID: documentID, segmentID: segmentID, offsetY: 300, height: 70),
+            recognisedText: "quarterly review with the board",
+            displayPage: 1
+        )!
+
+        let pending = await store.dailySummaryRequest(for: .now)
+        let request = try! XCTUnwrap(pending)
+        let start = ISO8601DateFormatter().string(from: Date.now.addingTimeInterval(86_400))
+        let response = try! JSONDecoder().decode(
+            DailySummaryResponse.self,
+            from: Data("""
+            {"schema_version":1,"date":"\(request.date)","summary":"A review.",
+             "key_points":[],"tasks":[],
+             "events":[{"title":"Quarterly review","start":"\(start)"}],
+             "people":[],"projects":[],"topics":[],"important_points":[],"reflection":""}
+            """.utf8)
+        )
+        _ = await store.applyDailySummary(
+            DailySummaryResult(response: response, request: request),
+            timeZone: .current
+        )
+
+        let events = try! ModelContext(container).fetch(FetchDescriptor<NoteEvent>())
+        XCTAssertEqual(events.count, 1, "the date was dropped and could never be added to Calendar")
+        XCTAssertFalse(events[0].isInCalendar)
+    }
+
+    func testAttributionPrefersTheNoteWhoseWordsMatch() {
+        // With several notes in a day, the guess has to be the right one.
+        let a = Note(notebookDocumentID: documentID, recognisedText: "groceries milk bread")
+        let b = Note(notebookDocumentID: documentID, recognisedText: "call Priya about the invoices")
+        XCTAssertEqual(
+            NotebookStore.attribute("Call Priya about the invoices", declared: nil, among: [a, b])?.id,
+            b.id
+        )
+    }
+
+    func testADeclaredNoteAlwaysWins() {
+        let a = Note(notebookDocumentID: documentID, recognisedText: "groceries milk bread")
+        let b = Note(notebookDocumentID: documentID, recognisedText: "call Priya about the invoices")
+        XCTAssertEqual(
+            NotebookStore.attribute("Call Priya", declared: a.id, among: [a, b])?.id,
+            a.id
+        )
     }
 }

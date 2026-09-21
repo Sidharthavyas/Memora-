@@ -157,3 +157,31 @@ test('Worker logs operational metadata but never note or summary content', async
   assert.equal(logs.includes(secretSummary), false);
   assert.match(logs, /daily_summary ok/);
 });
+
+test('a title the model gave a note reaches the client', async () => {
+  // The name a note is shown under in Recent Notes rides along with the day's
+  // summary rather than costing a second request per note.
+  const entry = note({ text: '12 Sept 10am meeting with OS' });
+  const provider = recordingProvider({
+    result: summaryResult({
+      note_titles: [{ note_id: entry.noteId, title: 'Meeting with OS' }]
+    })
+  });
+  const { worker } = workerWith(provider);
+  const response = await callWorker(worker, { body: await validBody({ notes: [entry] }) });
+
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(body.note_titles, [{ note_id: entry.noteId, title: 'Meeting with OS' }]);
+});
+
+test('a response with no titles still answers with the field', async () => {
+  // The client decodes a missing field as "no titles", but an older worker
+  // answering a newer app should not be the thing that proves it.
+  const provider = recordingProvider();
+  const { worker } = workerWith(provider);
+  const response = await callWorker(worker, { body: await validBody({ notes: [note()] }) });
+
+  const body = await response.json();
+  assert.deepEqual(body.note_titles, []);
+});

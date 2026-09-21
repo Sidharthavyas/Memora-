@@ -30,6 +30,78 @@ struct SearchService: Sendable {
             .sorted { $0.score == $1.score ? $0.when > $1.when : $0.score > $1.score }
     }
 
+    /// Everything in one scope, with nothing typed.
+    ///
+    /// A filter pill that only narrows a query is a filter pill that does
+    /// nothing until you type, which is precisely how it read: tapping Tasks
+    /// or People left the same list of recent notes on screen and looked
+    /// broken. Selecting a scope is itself a question — *show me the dates I
+    /// have written down* — and this is its answer.
+    func browse(scope: SearchScope, in notes: [Note], limit: Int = 50) -> [SearchResult] {
+        guard scope != .all else { return [] }
+
+        return notes.compactMap { note -> SearchResult? in
+            let tasks = note.tasks ?? []
+            let events = note.events ?? []
+
+            switch scope {
+            case .all:
+                return nil
+
+            case .handwriting:
+                let text = note.recognisedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+                return result(note, snippet: String(text.prefix(160)), in: scope)
+
+            case .tasks:
+                let open = tasks.filter { !$0.isDone }
+                guard let first = (open.first ?? tasks.first) else { return nil }
+                return result(note, snippet: describe(first, outOf: tasks.count), in: scope)
+
+            case .events:
+                guard let next = events.sorted(by: { $0.startDate < $1.startDate }).first else { return nil }
+                return result(note, snippet: describe(next, outOf: events.count), in: scope)
+
+            case .people:
+                guard !note.people.isEmpty else { return nil }
+                return result(note, snippet: note.people.joined(separator: ", "), in: scope)
+
+            case .places:
+                let places = events.compactMap { $0.location?.nilIfEmpty }
+                guard !places.isEmpty else { return nil }
+                return result(note, snippet: places.joined(separator: ", "), in: scope)
+            }
+        }
+        .sorted { $0.when > $1.when }
+        .prefix(limit)
+        .map { $0 }
+    }
+
+    private func result(_ note: Note, snippet: String, in scope: SearchScope) -> SearchResult {
+        SearchResult(
+            noteID: note.id,
+            title: note.title,
+            snippet: snippet,
+            when: note.updatedAt,
+            matchedIn: scope,
+            score: 0
+        )
+    }
+
+    private func describe(_ task: NoteTask, outOf total: Int) -> String {
+        let more = total > 1 ? " · \(total - 1) more" : ""
+        guard let due = task.dueDate else { return task.text + more }
+        return task.text + " · due " + due.formatted(.dateTime.day().month(.abbreviated)) + more
+    }
+
+    private func describe(_ event: NoteEvent, outOf total: Int) -> String {
+        let when = event.isAllDay
+            ? event.startDate.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated))
+            : event.startDate.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).hour().minute())
+        let more = total > 1 ? " · \(total - 1) more" : ""
+        return "\(event.title) · \(when)" + more
+    }
+
     private func evaluate(note: Note, terms: [String], scope: SearchScope) -> SearchResult? {
         let title = note.title.lowercased()
         let body = note.recognisedText.lowercased()

@@ -27,6 +27,14 @@ final class NoteTask {
     /// A date the notebook read out of the handwriting, if any.
     var dueDate: Date?
 
+    /// True when the writing named a clock time and not only a day.
+    ///
+    /// A due date on its own cannot be told apart from the notebook's default
+    /// hour for a dateless day, and the difference is what decides whether
+    /// putting this on the calendar produces an all-day entry or one at nine
+    /// in the morning that the reader never asked for.
+    var dueHasTime: Bool = false
+
     /// True when the user explicitly created this local task from a detection
     /// rather than it being a passive AI extraction. Re-analysis never removes
     /// a task the user deliberately promoted into their task list.
@@ -45,6 +53,27 @@ final class NoteTask {
     /// Identifier returned by EventKit, so we never create a duplicate.
     var reminderIdentifier: String?
 
+    /// Whether the reader also put this dated job on their calendar.
+    ///
+    /// A task and an appointment are the same sentence read two ways —
+    /// "pick up laundry tomorrow 5pm" is something to tick off *and*
+    /// something that occupies five o'clock. Memora offers both and writes
+    /// neither without a tap; this is what records that the tap happened, so
+    /// the offer is not made twice.
+    var isInCalendar: Bool = false
+
+    /// EventKit identifier of that calendar entry, so "Add to calendar" is
+    /// idempotent.
+    var calendarEventIdentifier: String?
+
+    /// What this task was pointing at when the line itself named nothing.
+    ///
+    /// "Remind me of that", written under a meeting, is a real instruction
+    /// with an unwritten subject. Recording the thing it referred to is what
+    /// lets the notebook say *which* meeting the reminder is for instead of
+    /// showing the reader a due date that appeared from nowhere.
+    var referentTitle: String?
+
     var createdAt: Date = Date.now
 
     /// The note this came from. The whole point of the relationship: a task in
@@ -58,10 +87,14 @@ final class NoteTask {
         priority: TaskPriority = .none,
         isDone: Bool = false,
         dueDate: Date? = nil,
+        dueHasTime: Bool = false,
         isUserCreated: Bool = false,
         isLocallyExtracted: Bool = false,
         isInReminders: Bool = false,
         reminderIdentifier: String? = nil,
+        isInCalendar: Bool = false,
+        calendarEventIdentifier: String? = nil,
+        referentTitle: String? = nil,
         createdAt: Date = .now,
         note: Note? = nil
     ) {
@@ -70,10 +103,14 @@ final class NoteTask {
         self.priority = priority
         self.isDone = isDone
         self.dueDate = dueDate
+        self.dueHasTime = dueHasTime
         self.isUserCreated = isUserCreated
         self.isLocallyExtracted = isLocallyExtracted
         self.isInReminders = isInReminders
         self.reminderIdentifier = reminderIdentifier
+        self.isInCalendar = isInCalendar
+        self.calendarEventIdentifier = calendarEventIdentifier
+        self.referentTitle = referentTitle
         self.createdAt = createdAt
         self.note = note
     }
@@ -108,6 +145,24 @@ final class NoteEvent {
     /// EventKit identifier, so "Add" is idempotent.
     var calendarEventIdentifier: String?
 
+    /// How long before the event the reader asked to be alerted, in minutes.
+    ///
+    /// An alert is not the same promise as a reminder: it is the calendar
+    /// entry's own alarm, and it is what actually makes the phone speak up at
+    /// 11:30 for a noon meeting. `nil` means the reader wanted none.
+    var alertMinutesBefore: Int?
+
+    /// Whether the reader also filed this as a checkable item in Reminders.
+    ///
+    /// Separate from the calendar alert on purpose. An alert goes off and is
+    /// gone; a reminder sits in a list until it is ticked off, and some people
+    /// want one, some the other, and some both. Memora offers both and writes
+    /// neither without a tap.
+    var isInReminders: Bool = false
+
+    /// EventKit identifier of that reminder, so "Remind me" is idempotent.
+    var reminderIdentifier: String?
+
     var createdAt: Date = Date.now
 
     var note: Note?
@@ -123,6 +178,9 @@ final class NoteEvent {
         isLocallyExtracted: Bool = false,
         isInCalendar: Bool = false,
         calendarEventIdentifier: String? = nil,
+        alertMinutesBefore: Int? = nil,
+        isInReminders: Bool = false,
+        reminderIdentifier: String? = nil,
         createdAt: Date = .now,
         note: Note? = nil
     ) {
@@ -136,6 +194,9 @@ final class NoteEvent {
         self.isLocallyExtracted = isLocallyExtracted
         self.isInCalendar = isInCalendar
         self.calendarEventIdentifier = calendarEventIdentifier
+        self.alertMinutesBefore = alertMinutesBefore
+        self.isInReminders = isInReminders
+        self.reminderIdentifier = reminderIdentifier
         self.createdAt = createdAt
         self.note = note
     }

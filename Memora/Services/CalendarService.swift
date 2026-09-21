@@ -107,6 +107,7 @@ final class CalendarService {
         isAllDay: Bool,
         location: String?,
         notes: String?,
+        alertMinutesBefore: Int? = nil,
         calendar: EKCalendar? = nil
     ) async -> Result<String, CalendarError> {
 
@@ -130,6 +131,13 @@ final class CalendarService {
         event.location = location
         event.notes = notes
         event.calendar = target
+
+        // The alarm is the whole point of an alert: an event with no alarm is
+        // a note in a grid the reader has to remember to look at. A negative
+        // relative offset is EventKit's way of saying "before it starts".
+        if let alertMinutesBefore {
+            event.addAlarm(EKAlarm(relativeOffset: TimeInterval(-alertMinutesBefore * 60)))
+        }
 
         do {
             try store.save(event, span: .thisEvent, commit: true)

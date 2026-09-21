@@ -46,6 +46,11 @@ final class Note {
     var id: UUID = UUID()
 
     /// Automatically derived title. Display-only.
+    ///
+    /// Read from the writing when the writing changes, and replaced by the
+    /// name the day's summary gives the note once it has read the whole of
+    /// it. The order matters: the summarised name is usually better, and it
+    /// survives until the reader writes something that makes it untrue.
     var title: String = "Untitled"
 
     var createdAt: Date = Date.now

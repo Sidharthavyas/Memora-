@@ -172,6 +172,7 @@ export function createWorker({
           date: body.date,
           summary: result.summary,
           key_points: result.key_points ?? [],
+          note_titles: result.note_titles ?? [],
           tasks: result.tasks ?? [],
           events: result.events ?? [],
           people: result.people ?? [],

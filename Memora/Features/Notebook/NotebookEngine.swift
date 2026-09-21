@@ -174,16 +174,34 @@ final class NotebookEngine {
         Task { [weak self] in await self?.catchUpLocalExtraction() }
     }
 
-    /// Reads any note whose current text the extractor has not seen yet.
+    /// Reads any note whose current text this version of the extractor has
+    /// not seen yet.
+    ///
+    /// Runs in batches until the notebook is caught up, rather than once over
+    /// the most recent few hundred notes. A fix to the reader has to reach
+    /// the whole notebook — a long notebook where only the recent end was
+    /// re-read is a notebook where the same sentence is read two different
+    /// ways depending on how far back it was written. The loop is bounded so
+    /// a note that somehow refuses to settle cannot spin here forever.
     private func catchUpLocalExtraction() async {
         guard settings.recogniseHandwriting else { return }
-        let pending = await store.notesAwaitingLocalExtraction(documentID: documentID)
-        guard !pending.isEmpty else { return }
-        Log.debug(Log.notebook, "reading \(pending.count) note(s) not yet extracted")
-        for note in pending {
+
+        var passes = 0
+        while passes < 40 {
             guard !Task.isCancelled else { return }
-            await extractItems(from: note.recognisedText, noteID: note.id)
+            let pending = await store.notesAwaitingLocalExtraction(documentID: documentID)
+            guard !pending.isEmpty else { break }
+            passes += 1
+            Log.debug(Log.notebook, "reading \(pending.count) note(s) not yet extracted")
+            for note in pending {
+                guard !Task.isCancelled else { return }
+                await extractItems(from: note.recognisedText, noteID: note.id)
+            }
+            // Let the pen through between batches. Catching up is never
+            // urgent, and it must never be what the writing waits behind.
+            await Task.yield()
         }
+
         await refreshMarkers()
     }
 
@@ -558,8 +576,26 @@ final class NotebookEngine {
 
         var handwritingIDs = Set<UUID>()
 
+        // The dated thing the region just above named, carried down the page.
+        //
+        // Segmentation is geometric, and rightly so — but it means a meeting
+        // and the "remind me of that" written under it can end up in two
+        // different notes, after which the second one names no time at all.
+        // Reading the page top to bottom and handing each region what the one
+        // above it was about is what keeps the reference intact.
+        var carriedAnchor: NoteItemExtractor.Anchor?
+        var previousRegionBottom: CGFloat?
+
         for region in regions {
             guard !Task.isCancelled else { return }
+
+            // Writing separated by more than a few blank lines is a different
+            // thought, not a continuation, so it inherits nothing.
+            if let previousRegionBottom,
+               region.bounds.minY - previousRegionBottom > NotebookGeometry.ruleHeight * 6 {
+                carriedAnchor = nil
+            }
+            previousRegionBottom = region.bounds.maxY
 
             let location = NotebookLocation(
                 documentID: documentID,
@@ -615,10 +651,16 @@ final class NotebookEngine {
                 //    on this device, now. This is what puts something the
                 //    reader just wrote into Today's Tasks and into the
                 //    calendar suggestions without waiting for the evening.
-                await extractItems(from: text, noteID: noteID)
+                carriedAnchor = await extractItems(
+                    from: text,
+                    noteID: noteID,
+                    inheriting: carriedAnchor
+                )
                 // 5. Ask the backend for an interpretation. Never blocking,
                 //    never required, never on the writing path.
                 if !text.isEmpty { await intelligence.enqueue(noteID: noteID) }
+            } else {
+                carriedAnchor = nil
             }
         }
 
@@ -650,12 +692,20 @@ final class NotebookEngine {
     ///
     /// The parse itself runs off the main actor. It is only a data detector
     /// and two regexes, but nothing that isn't ink belongs on the ink path.
-    private func extractItems(from text: String, noteID: UUID) async {
-        guard settings.recogniseHandwriting else { return }
+    ///
+    /// Returns the dated thing this text ended on, for the writing below it.
+    @discardableResult
+    private func extractItems(
+        from text: String,
+        noteID: UUID,
+        inheriting anchor: NoteItemExtractor.Anchor? = nil
+    ) async -> NoteItemExtractor.Anchor? {
+        guard settings.recogniseHandwriting else { return nil }
         let extraction = await Task.detached(priority: .utility) {
-            NoteItemExtractor.extract(from: text)
+            NoteItemExtractor.extract(from: text, inheriting: anchor)
         }.value
         await store.applyLocalExtraction(extraction, to: noteID)
+        return extraction.trailingAnchor
     }
 
     // MARK: - Deleting

@@ -31,6 +31,9 @@
 //
 
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct NoteItemExtractor {
 
@@ -40,10 +43,56 @@ struct NoteItemExtractor {
         let priority: TaskPriority
         let dueDate: Date?
 
+        /// True when the writing named a clock time, not just a day.
+        ///
+        /// Carried because a due date alone cannot be told apart from the
+        /// notebook's own default hour, and the difference decides whether
+        /// offering this on the calendar produces an all-day entry or a
+        /// 12 o'clock one.
+        let dueHasTime: Bool
+
         /// True when the same line also produced an event. The task is still
         /// real — it belongs in Today's Tasks — but the page gets one margin
         /// glyph for the line, not two stacked on the same ruled line.
         let mirrorsEvent: Bool
+
+        /// The dated thing this line was pointing at when it did not name a
+        /// time of its own — "remind me of that", written under a meeting.
+        /// Set only when the reference was resolved, and carried so the
+        /// notebook can say *which* thing the reminder is for.
+        var referentTitle: String? = nil
+
+        init(
+            text: String,
+            priority: TaskPriority,
+            dueDate: Date?,
+            dueHasTime: Bool = false,
+            mirrorsEvent: Bool,
+            referentTitle: String? = nil
+        ) {
+            self.text = text
+            self.priority = priority
+            self.dueDate = dueDate
+            self.dueHasTime = dueHasTime
+            self.mirrorsEvent = mirrorsEvent
+            self.referentTitle = referentTitle
+        }
+    }
+
+    /// The last dated thing the reader named, kept so a line that only points
+    /// back at it can be given the same time.
+    ///
+    /// This is what closes the gap the page geometry opens. Memora splits
+    /// writing into notes by looking at blank paper, which is right — but it
+    /// means "Meeting with OS tomorrow 12 PM" and the "remind me of that"
+    /// written under it can land in two different notes, and the second one
+    /// then names no time at all. The anchor travels with the reading order
+    /// so the reference survives the split.
+    struct Anchor: Sendable, Equatable {
+        let title: String
+        let date: Date
+        /// True when the writing named a clock time, not just a day.
+        let hasTime: Bool
     }
 
     /// Something that happens at a time.
@@ -58,12 +107,45 @@ struct NoteItemExtractor {
         var tasks: [Task] = []
         var events: [Event] = []
 
+        /// The dated thing this text ended on, offered to whatever the reader
+        /// wrote next. Deliberately only what *this* text named: an anchor is
+        /// passed one step down the page, not broadcast to the rest of it, so
+        /// a date at the top of a page cannot attach itself to an unrelated
+        /// line at the bottom.
+        var trailingAnchor: Anchor? = nil
+
         var isEmpty: Bool { tasks.isEmpty && events.isEmpty }
     }
 
-    /// A note region is a few lines of handwriting, not a document. Caps keep
-    /// one runaway page from filling the aside with forty suggestions.
-    static let maxItemsPerKind = 8
+    /// How this reading is stamped on a note, so an improved extractor is
+    /// allowed to look again.
+    ///
+    /// Each note's text is read once and the result recorded, which is what
+    /// stops every launch from resurrecting suggestions the reader has
+    /// dismissed. The cost is that a *fixed* extractor never gets to re-read
+    /// a notebook that was already read wrongly: the writing has not changed,
+    /// so the notebook is content, and a task dated to the wrong day sits
+    /// there forever. Bumping this is how a fix reaches writing that already
+    /// exists — one re-read per note, then quiet again.
+    ///
+    /// Bump it whenever a change here would produce a different reading of
+    /// the same words.
+    ///
+    ///   1 — first local extraction
+    ///   2 — date-word repair no longer eats the day of the month; a date on
+    ///       its own ruled line joins the writing beside it; cues match on
+    ///       word boundaries; wider verb and event vocabulary
+    static let version = 2
+
+    /// Most one note region can offer of each kind.
+    ///
+    /// A cap still has to exist — a page of prose that trips the classifier
+    /// should not be able to post forty suggestions — but 8 was too mean for
+    /// the thing people actually write: a page of a dozen or more jobs, every
+    /// one of them real, of which the reader silently got the first eight.
+    /// The aside pages its list rather than growing without end, so a longer
+    /// reading costs a page turn, not a scroll.
+    static let maxItemsPerKind = 30
 
     /// Longest line still treated as one item. Beyond this it is prose.
     private static let maxLineLength = 240
@@ -76,10 +158,15 @@ struct NoteItemExtractor {
 
     /// Extracts tasks and events from one note's text.
     ///
+    /// `inheriting` is the dated thing the writing immediately above this text
+    /// named, if any. It is what lets "remind me of that" keep the meeting's
+    /// time after the page geometry has put the two lines in separate notes.
+    ///
     /// `now` and `calendar` are injected so the behaviour is testable; the
     /// data detector resolves "tomorrow" against the current date itself.
     static func extract(
         from text: String,
+        inheriting inherited: Anchor? = nil,
         now: Date = .now,
         calendar: Calendar = .current
     ) -> Result {
@@ -91,13 +178,23 @@ struct NoteItemExtractor {
 
         var result = Result()
 
-        for rawLine in trimmed.split(whereSeparator: \.isNewline) {
+        // What the line before pointed at. Starts as whatever the writing
+        // above this note left behind, and is replaced the moment this text
+        // names a date of its own.
+        var anchor = inherited
+        var anchorIsLocal = false
+
+        for rawLine in logicalLines(in: trimmed) {
             if result.tasks.count >= maxItemsPerKind && result.events.count >= maxItemsPerKind {
                 break
             }
 
             let marked = stripListMarkers(String(rawLine))
-            let (body, priority) = stripPriority(from: marked.body)
+            let (stripped, priority) = stripPriority(from: marked.body)
+            // Handwriting reaches here one character short of correct, and the
+            // words that have to be exact are precisely the ones a date
+            // detector reads. Repair those before detection, not after.
+            let body = repairDateWords(in: stripped)
             guard body.count >= 3, body.count <= maxLineLength else { continue }
 
             let schedule = schedule(in: body, detector: detector, calendar: calendar)
@@ -106,14 +203,14 @@ struct NoteItemExtractor {
             // event. Keeping it would put "Tomorrow" in the reader's aside.
             guard subject.count >= 3 else { continue }
 
-            let lowered = body.lowercased()
+            let scanned = normalised(body)
             let isTask = looksLikeTask(
                 subject: subject,
-                line: lowered,
+                line: scanned,
                 hadListMarker: marked.hadMarker
             )
             let isEvent = schedule.map {
-                looksLikeEvent(line: lowered, hasTime: $0.hasTime, subject: subject, isTask: isTask)
+                looksLikeEvent(line: scanned, hasTime: $0.hasTime, subject: subject, isTask: isTask)
             } ?? false
 
             if isEvent, let schedule, result.events.count < maxItemsPerKind {
@@ -128,18 +225,259 @@ struct NoteItemExtractor {
             }
 
             if isTask, result.tasks.count < maxItemsPerKind {
+                // A line with no time of its own that points back at one —
+                // "remind me of that" — is given the time it was pointing at.
+                // A line that names its own time keeps it; the reference is
+                // only ever used to fill a gap, never to overrule the writing.
+                let backReference = schedule == nil ? reference(in: subject) : nil
+                let referent = backReference == nil ? nil : anchor
+
                 result.tasks.append(
                     Task(
-                        text: headline(subject),
+                        // A line that names nothing of its own reads as
+                        // nothing in a list of reminders. "Remind me of that"
+                        // in the Reminders app is useless; the thing it was
+                        // pointing at is the reminder the reader meant.
+                        text: headline(
+                            backReference == .whole && referent != nil
+                                ? referent!.title
+                                : subject
+                        ),
                         priority: priority,
-                        dueDate: schedule?.date,
-                        mirrorsEvent: isEvent
+                        dueDate: schedule?.date ?? referent?.date,
+                        dueHasTime: schedule?.hasTime ?? referent?.hasTime ?? false,
+                        mirrorsEvent: isEvent,
+                        referentTitle: referent?.title
                     )
                 )
             }
+
+            // This line becomes what the next one can point back at, but only
+            // when the reader actually wrote a date here and it named something.
+            if let schedule, isEvent || isTask {
+                anchor = Anchor(
+                    title: headline(subject),
+                    date: schedule.date,
+                    hasTime: schedule.hasTime
+                )
+                anchorIsLocal = true
+            }
         }
 
+        result.tasks = withoutFragments(result.tasks)
+
+        // Only an anchor this text produced is offered onward. An inherited
+        // one has already been used here and is not relayed further down the
+        // page, which keeps a single date from attaching itself to everything
+        // written after it.
+        result.trailingAnchor = anchorIsLocal ? anchor : nil
         return result
+    }
+
+    /// Drops a task that is only part of another one.
+    ///
+    /// A safety net under `logicalLines`: when a wrap is missed, the reader
+    /// ends up with both "Send the deck" and "Send the deck to the design
+    /// team", which is one job described twice. The longer reading is the one
+    /// that survives, and anything the reader has dated keeps its date.
+    private static func withoutFragments(_ tasks: [Task]) -> [Task] {
+        guard tasks.count > 1 else { return tasks }
+        return tasks.enumerated().filter { index, task in
+            let mine = task.text.lowercased()
+            return !tasks.enumerated().contains { otherIndex, other in
+                guard otherIndex != index else { return false }
+                let theirs = other.text.lowercased()
+                guard theirs.count > mine.count, theirs.contains(mine) else { return false }
+                // Equal-length duplicates would otherwise delete each other;
+                // only a strictly longer reading absorbs a shorter one.
+                return true
+            }
+        }.map(\.element)
+    }
+
+    // MARK: - One thought, however many ruled lines it took
+
+    /// Groups the recogniser's *visual* lines into the thoughts they belong to.
+    ///
+    /// Vision returns one line per line of handwriting, which is a fact about
+    /// the paper and not about what the reader meant. A single instruction
+    /// written across three ruled lines used to arrive here as three lines and
+    /// leave as three tasks — the reader wrote one thing and got a list.
+    ///
+    /// Joining is deliberately cautious, because merging two real items loses
+    /// one of them. Only two seams are treated as a wrap, and both are places
+    /// where a sentence was obviously cut mid-phrase:
+    ///
+    ///   * the next line opens with a word that can only continue a thought
+    ///     ("to the design team", "and the invoices")
+    ///   * this line ends on one, or on a comma or dash
+    ///
+    /// A bullet, dash or checkbox always starts a new item, whatever the
+    /// words around it say, and a line that ended in a full stop is finished.
+    static func logicalLines(in text: String) -> [String] {
+        let raw = text
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard raw.count > 1 else { return raw }
+
+        var joined: [String] = []
+        for line in raw {
+            guard let previous = joined.last, continues(previous, with: line) else {
+                joined.append(line)
+                continue
+            }
+            joined[joined.count - 1] = previous + " " + line
+        }
+        return joined
+    }
+
+    /// Words that cannot open a thought, only carry one on.
+    ///
+    /// Kept to function words with no life of their own. Anything that can
+    /// legitimately start a line the reader meant as separate — "before",
+    /// "after", "remind", a verb — is absent on purpose.
+    private static let continuationWords: Set<String> = [
+        "and", "or", "but", "with", "to", "for", "of", "in", "on", "at",
+        "from", "by", "the", "a", "an", "into", "onto", "than", "via",
+        "about", "along", "across", "towards", "toward", "between", "among"
+    ]
+
+    private static func continues(_ previous: String, with line: String) -> Bool {
+        // A list marker is the reader saying "new item" in their own hand.
+        guard !stripListMarkers(line).hadMarker else { return false }
+        // A sentence that ended, ended — and a line ending in a colon is a
+        // heading over what follows, not the first half of it.
+        guard let last = previous.last, !".?!:".contains(last) else { return false }
+        // Two lines that together are no longer a line are two items.
+        guard previous.count + line.count + 1 <= maxLineLength else { return false }
+
+        // A line that is nothing but a date names nothing on its own, and on
+        // its own it is thrown away. Whichever side of the seam it fell,
+        // it belongs to the writing next to it: "12 PM tomorrow" over "meet"
+        // is one appointment written across two ruled lines, and reading it
+        // as two lines is how the reader got neither.
+        if namesOnlyASchedule(previous) || namesOnlyASchedule(line) { return true }
+
+        let opener = firstWord(of: line)
+        if continuationWords.contains(opener) { return true }
+
+        let closer = lastWord(of: previous)
+        if continuationWords.contains(closer) { return true }
+        // "…send the deck to Priya," — a trailing comma or dash is a wrap.
+        return ",-–—/".contains(previous.last!)
+    }
+
+    /// Words that sit around a written date without naming anything.
+    private static let scheduleFiller: Set<String> = [
+        "on", "at", "by", "from", "to", "this", "next", "the", "a", "of",
+        "am", "pm", "a m", "p m", "o", "clock", "oclock", "hrs", "hr",
+        "sharp", "around", "approx", "about", "st", "nd", "rd", "th"
+    ]
+
+    /// Whether a whole line is a written date and nothing else.
+    ///
+    /// "12 PM tomorrow", "Friday 3pm", "21 September" — lines a reader writes
+    /// beside a thing rather than instead of it. Detection alone is not
+    /// enough to decide this: "Call mom tomorrow" also contains a date, and
+    /// it names its own subject.
+    static func namesOnlyASchedule(_ line: String) -> Bool {
+        let body = stripListMarkers(line).body
+        guard matches(timePattern, in: body) || matches(dayPattern, in: body) else { return false }
+
+        let tokens = body
+            .lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != ":" })
+            .map(String.init)
+        guard !tokens.isEmpty else { return false }
+
+        return tokens.allSatisfy { token in
+            if dateVocabulary.contains(token) { return true }
+            if scheduleFiller.contains(token) { return true }
+            if token.allSatisfy({ $0.isNumber || $0 == ":" }) { return true }
+            return matches(timePattern, in: token) || matches(dayPattern, in: token)
+        }
+    }
+
+    private static func firstWord(of line: String) -> String {
+        line.lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .first
+            .map(String.init) ?? ""
+    }
+
+    private static func lastWord(of line: String) -> String {
+        line.lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .last
+            .map(String.init) ?? ""
+    }
+
+    // MARK: - Pointing back at something already written
+
+    /// How a line refers to writing above it.
+    enum Reference: Sendable, Equatable {
+        /// The line names nothing of its own: "remind me of that".
+        case whole
+        /// The line has its own subject and points at a time it does not
+        /// restate: "send the deck before that".
+        case qualified
+    }
+
+    /// Words that point at something the reader already wrote down rather
+    /// than naming it again.
+    private static let referringWords: Set<String> = [
+        "that", "this", "it", "these", "those", "them", "above", "same", "there"
+    ]
+
+    /// Words that carry no subject. A line made only of these — with or
+    /// without a referring word — has told us to remember something without
+    /// saying what, which is exactly when the line above is the answer.
+    private static let carrierWords: Set<String> = [
+        "remind", "reminder", "reminders", "reminding", "remember", "forget",
+        "forgot", "dont", "don", "do", "not", "also", "please", "pls", "plz",
+        "me", "my", "us", "we", "i", "of", "about", "for", "to", "the", "a",
+        "an", "and", "again", "set", "add", "put", "make", "sure", "keep",
+        "in", "mind", "up", "on", "at", "need", "needs", "have", "has",
+        "must", "should", "before", "after", "ahead", "too", "as", "well"
+    ]
+
+    /// Prepositional back-references. A line that carries its own subject only
+    /// inherits a time when it points at one this explicitly — otherwise every
+    /// sentence containing the word "this" would start collecting dates.
+    private static let referringPhrases: [String] = [
+        "for that", "of that", "about that", "before that", "after that",
+        "for this", "of this", "about this", "before this", "after this",
+        "for it", "of it", "about it", "before it", "after it",
+        "same day", "same time", "that day", "that time"
+    ]
+
+    /// Whether a line points back at something dated, and how much of itself
+    /// it leaves unsaid.
+    static func reference(in subject: String) -> Reference? {
+        let lowered = subject.lowercased()
+        let words = lowered
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+        guard !words.isEmpty else { return nil }
+
+        // A single letter is never a subject — it is the tail of "don't"
+        // after the apostrophe, or a stray mark recognition kept.
+        let namesNothingElse = words.allSatisfy {
+            $0.count < 2 || referringWords.contains($0) || carrierWords.contains($0)
+        }
+        if namesNothingElse {
+            // "Remind me" with nothing after it is still a back-reference;
+            // "and also" is not, so one of the two has to be present.
+            let pointsBack = words.contains { referringWords.contains($0) }
+            let asksToRemember = words.contains {
+                $0 == "remind" || $0 == "reminder" || $0 == "reminding"
+                    || $0 == "remember" || $0 == "forget" || $0 == "forgot"
+            }
+            return (pointsBack || asksToRemember) ? .whole : nil
+        }
+
+        return referringPhrases.contains(where: { lowered.contains($0) }) ? .qualified : nil
     }
 
     // MARK: - Classification
@@ -148,24 +486,32 @@ struct NoteItemExtractor {
     /// against the *first* word of the subject, so "call with alwaysON" is a
     /// task while "the call went well" is not.
     private static let actionVerbs: Set<String> = [
-        "add", "apply", "arrange", "ask", "book", "bring", "buy", "cancel",
-        "charge", "check", "clean", "collect", "complete", "confirm", "call",
-        "deposit", "draft", "drop", "email", "file", "fill", "find", "finish",
-        "fix", "follow", "get", "give", "install", "invite", "mail", "make",
-        "message", "move", "order", "organise", "organize", "pack", "pay",
-        "ping", "plan", "post", "practise", "practice", "prepare", "print",
-        "publish", "read", "register", "remind", "renew", "reply", "reschedule",
-        "reserve", "respond", "return", "review", "revise", "run", "schedule",
-        "send", "share", "ship", "sign", "study", "submit", "sync", "take",
-        "talk", "tell", "text", "transfer", "update", "upload", "water",
-        "write"
+        "add", "apply", "arrange", "ask", "attend", "back", "book", "bring",
+        "build", "buy", "cancel", "charge", "chase", "check", "clean", "clear",
+        "collect", "complete", "confirm", "call", "cook", "deliver", "deposit",
+        "download", "draft", "drop", "email", "enrol", "enroll", "export",
+        "file", "fill", "finalise", "finalize", "find", "finish", "fix",
+        "follow", "get", "give", "hand", "install", "invite", "join", "mail",
+        "make", "message", "move", "order", "organise", "organize", "pack",
+        "pay", "pick", "ping", "plan", "post", "practise", "practice",
+        "prepare", "print", "publish", "pull", "push", "read", "record",
+        "refill", "register", "remind", "renew", "repair", "replace", "reply",
+        "report", "request", "reschedule", "reserve", "reset", "respond",
+        "return", "review", "revise", "run", "schedule", "scan", "sell",
+        "send", "set", "settle", "share", "ship", "sign", "sort", "start",
+        "study", "submit", "sync", "take", "talk", "tell", "test", "text",
+        "track", "transfer", "update", "upload", "verify", "wash", "watch",
+        "water", "wrap", "write"
     ]
 
     /// Phrases that make a line a task wherever they appear in it.
+    ///
+    /// Matched on word boundaries, so "must" is a cue and "mustard" is not.
     private static let taskCues: [String] = [
-        "need to", "needs to", "have to", "has to", "must ", "should ",
-        "don't forget", "dont forget", "do not forget", "remember to",
-        "to-do", "todo", "action item", "follow up", "make sure", "chase up"
+        "need to", "needs to", "have to", "has to", "must", "should",
+        "don't forget", "do not forget", "remember to", "remember that",
+        "to-do", "todo", "action item", "follow up", "followup", "make sure",
+        "chase up", "sort out", "deal with", "get this done", "by eod", "due"
     ]
 
     /// Nouns that name something happening at a time rather than something to
@@ -173,14 +519,48 @@ struct NoteItemExtractor {
     /// they are not here, and a bare "call" is a task unless it is a "call
     /// with" somebody.
     private static let eventCues: [String] = [
-        "meeting", "meet ", "meet@", "standup", "stand-up", "stand up",
-        "catch up", "catchup", "1:1", "one on one", "interview", "appointment",
-        "appt", "lunch", "dinner", "breakfast", "brunch", "coffee", "drinks",
-        "demo", "presentation", "webinar", "conference", "class", "lecture",
-        "exam", "flight", "train", "party", "birthday", "anniversary",
-        "wedding", "doctor", "dentist", "clinic", "session", "visit", "trip",
-        "call with", "call w/", "sync with", "chat with"
+        "meeting", "meet", "meets", "meeting with", "standup", "stand-up",
+        "stand up", "catch up", "catchup", "1:1", "one on one", "interview",
+        "appointment", "appt", "lunch", "dinner", "breakfast", "brunch",
+        "coffee", "drinks", "demo", "presentation", "webinar", "conference",
+        "class", "lecture", "seminar", "workshop", "exam", "flight", "train",
+        "party", "birthday", "anniversary", "wedding", "funeral", "doctor",
+        "dentist", "clinic", "checkup", "check-up", "physio", "haircut",
+        "session", "visit", "trip", "match", "game", "rehearsal", "concert",
+        "gig", "movie", "film", "call with", "call w/", "sync with",
+        "chat with", "speak with"
     ]
+
+    /// A line reduced to lowercase words separated and surrounded by single
+    /// spaces, so a cue can be looked for on word boundaries.
+    ///
+    /// The previous approach — plain substring matching, with a trailing
+    /// space stuck on "meet " to keep it from matching "meeting" — could not
+    /// see a cue that ended the line. "12 PM tomorrow meet" contains "meet"
+    /// and does not contain "meet ", which is why it reached the reader as
+    /// nothing at all.
+    private static func normalised(_ text: String) -> String {
+        " " + text
+            .lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .joined(separator: " ") + " "
+    }
+
+    private static func contains(_ cue: String, in normalisedLine: String) -> Bool {
+        normalisedLine.contains(normalised(cue))
+    }
+
+    /// Longest a line can be and still be read as a to-do purely because it
+    /// opens with a verb.
+    ///
+    /// This is the guard that keeps a page of prose from becoming a task
+    /// list. "Take the 7am train and you'll be there before the others have
+    /// finished breakfast" opens with an action verb and is not a task; a
+    /// to-do written by hand is short, because the whole point of writing one
+    /// down is not writing a paragraph. An explicit cue — a bullet, "need
+    /// to", "don't forget" — still counts at any length, because there the
+    /// reader has said so outright.
+    private static let maxImperativeWords = 12
 
     private static func looksLikeTask(
         subject: String,
@@ -190,12 +570,12 @@ struct NoteItemExtractor {
         // A question is a thought, not an instruction.
         if subject.hasSuffix("?") { return false }
         if hadListMarker { return true }
-        if taskCues.contains(where: { line.contains($0) }) { return true }
-        guard let first = subject
+        if taskCues.contains(where: { contains($0, in: line) }) { return true }
+
+        let words = subject
             .lowercased()
             .split(whereSeparator: { $0 == " " || $0 == "\t" })
-            .first
-        else { return false }
+        guard let first = words.first, words.count <= maxImperativeWords else { return false }
         return actionVerbs.contains(String(first).trimmingCharacters(in: .punctuationCharacters))
     }
 
@@ -205,7 +585,7 @@ struct NoteItemExtractor {
         subject: String,
         isTask: Bool
     ) -> Bool {
-        if eventCues.contains(where: { line.contains($0) }) { return true }
+        if eventCues.contains(where: { contains($0, in: line) }) { return true }
         // A clock time is the strongest signal there is: nobody writes
         // "12 PM" beside something that does not happen at 12 PM.
         if hasTime { return true }
@@ -222,6 +602,210 @@ struct NoteItemExtractor {
             word.contains("\u{2019}s") || word.contains("'s")
                 || (word.first?.isUppercase ?? false)
         }
+    }
+
+    // MARK: - Repairing what recognition nearly got right
+
+    /// The words a date detector cannot be flexible about.
+    ///
+    /// Everything else in a line can be misread and the line still works: a
+    /// mangled name is a mangled title, which is a cosmetic problem. A mangled
+    /// *date word* is a silent failure — "friday" read as "frdday" produces a
+    /// task with no due date at all, and "12 Aug" read as "12 Cug" produces an
+    /// appointment on entirely the wrong day.
+    private static let dateVocabulary: [String] = [
+        "today", "tonight", "tomorrow", "yesterday", "week", "weekend", "month",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun",
+        "january", "february", "march", "april", "may", "june", "july",
+        "august", "september", "october", "november", "december",
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+        "noon", "midnight", "midday", "morning", "afternoon", "evening", "night"
+    ]
+
+    /// Repairs date words that recognition nearly got right, and rejoins ones
+    /// it split in half.
+    ///
+    /// Deliberately conservative, because a wrong repair is worse than none:
+    ///
+    ///   * a word is only replaced when it is *close* to a date word and not
+    ///     already a date word itself
+    ///   * how close depends on length — a long word can afford two wrong
+    ///     letters, a short one cannot afford any unless a number is sitting
+    ///     next to it, which is what a date looks like ("12 Cug")
+    ///   * two adjacent fragments are only joined when the joined form is a
+    ///     date word, so "tom orrow" becomes "tomorrow" while "on 2" does not
+    ///     become anything
+    static func repairDateWords(in line: String) -> String {
+        var tokens = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        guard !tokens.isEmpty else { return line }
+
+        let dictionary = WordChecker()
+
+        // Pass one: rejoin a date word that recognition broke in two.
+        var joined: [String] = []
+        var index = 0
+        while index < tokens.count {
+            if index + 1 < tokens.count,
+               canJoin(tokens[index], tokens[index + 1], dictionary: dictionary),
+               let repaired = closestDateWord(to: tokens[index] + tokens[index + 1], allowingDistance: 1),
+               repaired.count >= minimumJoinedDateWord {
+                joined.append(preservingTrailingPunctuation(of: tokens[index + 1], on: repaired))
+                index += 2
+                continue
+            }
+            joined.append(tokens[index])
+            index += 1
+        }
+        tokens = joined
+
+        // Pass two: repair a single word that is nearly a date word.
+        for (position, token) in tokens.enumerated() {
+            let bare = token.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            guard bare.count >= 3 else { continue }
+            let lowered = bare.lowercased()
+            // Already correct: leave it exactly as the reader wrote it.
+            guard !dateVocabulary.contains(lowered) else { continue }
+
+            // The decisive guard: a word the dictionary knows is a word the
+            // reader meant. "frdday" is not English and is worth repairing to
+            // "friday"; "the" and "deck" are English, sit one edit from "tue"
+            // and "dec", and repairing them would rewrite the reader's own
+            // sentence into a date that was never there.
+            guard !dictionary.isRealWord(bare) else { continue }
+
+            // A short token is only worth repairing when it sits beside a
+            // number, which is the shape of a written date.
+            let nextToNumber = [position - 1, position + 1]
+                .filter { $0 >= 0 && $0 < tokens.count }
+                .contains { tokens[$0].contains(where: \.isNumber) }
+            let allowance = bare.count >= 7 ? 2 : (bare.count >= 5 ? 1 : (nextToNumber ? 1 : 0))
+            guard allowance > 0 else { continue }
+
+            if let repaired = closestDateWord(to: lowered, allowingDistance: allowance) {
+                tokens[position] = preservingTrailingPunctuation(of: token, on: repaired)
+            }
+        }
+
+        return tokens.joined(separator: " ")
+    }
+
+    /// Shortest date word two fragments are allowed to be joined into.
+    ///
+    /// Rejoining is for a long word recognition tore in half — "tom orrow",
+    /// "septem ber". A three-letter abbreviation is never the result of a
+    /// tear; it is only ever reached by throwing away one of the two words
+    /// the reader wrote, which is how "3 Nov" used to lose the 3rd.
+    private static let minimumJoinedDateWord = 5
+
+    /// Whether two adjacent fragments may be glued back into one date word.
+    ///
+    /// Every guard here exists because its absence produced a wrong date, not
+    /// a missing one — which is the worse of the two failures, because the
+    /// reader has no way to tell it happened:
+    ///
+    ///   * a fragment carrying a digit is a written date's *day*. "1 October"
+    ///     is one edit from "october", and joining it silently deleted the
+    ///     first of the month.
+    ///   * two fragments that are both real English words are two real words.
+    ///     "to pay" is one edit from "today", and joining it turned "remind me
+    ///     to pay rent on 1 October" into a task due this morning.
+    ///   * a fragment that is already a date word is not half of one.
+    private static func canJoin(_ first: String, _ second: String, dictionary: WordChecker) -> Bool {
+        let left = first.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        let right = second.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        guard !left.isEmpty, !right.isEmpty else { return false }
+        guard !left.contains(where: \.isNumber), !right.contains(where: \.isNumber) else { return false }
+        guard !dateVocabulary.contains(left.lowercased()),
+              !dateVocabulary.contains(right.lowercased()) else { return false }
+        // At least one half has to be something the language does not
+        // recognise — that is what makes it the debris of a torn word.
+        return !dictionary.isRealWord(left) || !dictionary.isRealWord(right)
+    }
+
+    /// The date word within `distance` edits of `candidate`, if exactly one is
+    /// close enough to be worth trusting.
+    private static func closestDateWord(to candidate: String, allowingDistance distance: Int) -> String? {
+        let lowered = candidate.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        guard lowered.count >= 3 else { return nil }
+
+        var best: (word: String, distance: Int)?
+        for word in dateVocabulary {
+            // Comparing words of wildly different lengths wastes time and
+            // invites nonsense matches.
+            guard abs(word.count - lowered.count) <= distance else { continue }
+            let edits = editDistance(lowered, word, limit: distance)
+            guard edits <= distance else { continue }
+            if let current = best, current.distance <= edits { continue }
+            best = (word, edits)
+        }
+        guard let best, best.distance > 0 || lowered != best.word else { return best?.word }
+        return best.word
+    }
+
+    /// Levenshtein, abandoned as soon as it exceeds `limit`.
+    private static func editDistance(_ a: String, _ b: String, limit: Int) -> Int {
+        let first = Array(a)
+        let second = Array(b)
+        if abs(first.count - second.count) > limit { return limit + 1 }
+
+        var previous = Array(0...second.count)
+        var current = [Int](repeating: 0, count: second.count + 1)
+        for i in 1...max(first.count, 1) {
+            guard i <= first.count else { break }
+            current[0] = i
+            var rowBest = current[0]
+            for j in 1...second.count {
+                current[j] = min(
+                    previous[j] + 1,
+                    current[j - 1] + 1,
+                    previous[j - 1] + (first[i - 1] == second[j - 1] ? 0 : 1)
+                )
+                rowBest = min(rowBest, current[j])
+            }
+            if rowBest > limit { return limit + 1 }
+            swap(&previous, &current)
+        }
+        return previous[second.count]
+    }
+
+    /// Asks the system dictionary whether a token is a real English word.
+    ///
+    /// One checker per repair pass: `UITextChecker` is not documented as
+    /// thread-safe, and this runs on the recognition actor rather than the
+    /// main one.
+    private struct WordChecker {
+        #if canImport(UIKit)
+        private let checker = UITextChecker()
+        #endif
+
+        func isRealWord(_ token: String) -> Bool {
+            #if canImport(UIKit)
+            let text = token as NSString
+            guard text.length > 0 else { return false }
+            let misspelled = checker.rangeOfMisspelledWord(
+                in: token,
+                range: NSRange(location: 0, length: text.length),
+                startingAt: 0,
+                wrap: false,
+                language: "en_US"
+            )
+            return misspelled.location == NSNotFound
+            #else
+            // Without a dictionary, fall back to leaving short words alone —
+            // they are where the false repairs live.
+            return token.count <= 4
+            #endif
+        }
+    }
+
+    /// Keeps the punctuation the reader wrote — "friday," stays comma'd.
+    private static func preservingTrailingPunctuation(of original: String, on replacement: String) -> String {
+        let trailing = original.drop { $0.isLetter || $0.isNumber }
+        guard let suffix = original.last, !suffix.isLetter, !suffix.isNumber, !trailing.isEmpty else {
+            return replacement
+        }
+        return replacement + String(suffix)
     }
 
     // MARK: - Dates

@@ -28,6 +28,7 @@ export function summaryResult(overrides = {}) {
   return {
     summary: 'A coherent reflection of the day.',
     key_points: [],
+    note_titles: [],
     tasks: [],
     events: [],
     people: [],

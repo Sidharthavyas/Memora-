@@ -32,6 +32,7 @@ struct NoteDetailView: View {
     @Environment(\.memoraAppearance) private var appearance
     @Environment(\.navigator) private var navigator
     @Environment(\.calendarService) private var calendarService
+    @Environment(\.notebookStore) private var store
     @Environment(\.reminderService) private var reminderService
     @Environment(\.notificationService) private var notificationService
     @Environment(\.intelligence) private var intelligence
@@ -70,8 +71,8 @@ struct NoteDetailView: View {
             }
         }
         .sheet(item: $calendarDraft) { draft in
-            CalendarConfirmationSheet(draft: draft) { savedDraft, identifier in
-                applyCalendarSave(savedDraft, identifier: identifier)
+            CalendarConfirmationSheet(draft: draft) { outcome in
+                applyCalendarSave(outcome)
             }
         }
     }
@@ -110,6 +111,11 @@ struct NoteDetailView: View {
                 navigator.goToNoteInNotebook(note.id)
             }
             .padding(.top, 22)
+            // Air under the button. Every section below is a `Block`, which
+            // carries its own 44 underneath and none above, so without this
+            // whichever section happens to come first reads as a trimmed-off
+            // continuation of the button rather than a new thing.
+            .padding(.bottom, 44)
 
             if let summary = note.summary, !summary.isEmpty {
                 Block(title: "Summary") {
@@ -118,7 +124,6 @@ struct NoteDetailView: View {
                         .foregroundStyle(tokens.ink)
                         .measure(58)
                 }
-                .padding(.top, 44)
             }
 
             if !note.importantPoints.isEmpty {
@@ -141,16 +146,18 @@ struct NoteDetailView: View {
                 Block(title: "Tasks") {
                     VStack(spacing: 0) {
                         ForEach(tasks.sorted { $0.priority.rank < $1.priority.rank }) { task in
-                            HStack(spacing: 12) {
-                                TaskRow(task: task, onToggle: { toggle(task) })
+                            itemRow {
+                                TaskRow(task: task, onToggle: { toggle(task) }, showsSeparator: false)
+                            } actions: {
                                 if !task.isInReminders {
-                                    Button("Remind me") { remind(task) }
-                                        .font(MemoraFont.caption)
-                                        .fontWeight(.medium)
-                                        .foregroundStyle(tokens.blue)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
-                                        .glassCapsule(.g1, interactive: true)
+                                    itemAction("Remind me", icon: .bell) { remind(task) }
+                                }
+                                if !task.isInCalendar {
+                                    // A dated job is also a thing that
+                                    // occupies a time. Which of the two the
+                                    // notebook happened to file it as is not
+                                    // the reader's problem, so both are here.
+                                    itemAction("Add to calendar", icon: .calendar) { addToCalendar(task) }
                                 }
                             }
                         }
@@ -162,16 +169,21 @@ struct NoteDetailView: View {
                 Block(title: "Dates") {
                     VStack(spacing: 0) {
                         ForEach(events.sorted { $0.startDate < $1.startDate }) { event in
-                            HStack(spacing: 12) {
-                                EventRow(event: event)
+                            itemRow {
+                                EventRow(event: event, showsSeparator: false)
+                            } actions: {
                                 if !event.isInCalendar {
-                                    Button("Add") { add(event) }
-                                        .font(MemoraFont.caption)
-                                        .fontWeight(.medium)
-                                        .foregroundStyle(tokens.blue)
-                                        .padding(.horizontal, 13)
-                                        .padding(.vertical, 7)
-                                        .glassCapsule(.g1, interactive: true)
+                                    itemAction("Add to calendar", icon: .calendar) { add(event) }
+                                }
+                                if !event.isInReminders {
+                                    // On the calendar and still nowhere that
+                                    // will nudge you. This is the one tap that
+                                    // used to mean opening Reminders and
+                                    // typing the meeting out again by hand.
+                                    itemAction("Remind me", icon: .bell) { remind(event) }
+                                }
+                                if !hasTask(for: event, in: note) {
+                                    itemAction("Add as task", icon: .check) { addAsTask(event) }
                                 }
                             }
                         }
@@ -328,9 +340,49 @@ struct NoteDetailView: View {
         calendarDraft = CalendarEventDraft(event: event)
     }
 
-    private func applyCalendarSave(_ draft: CalendarEventDraft, identifier: String) {
-        guard let note,
-              let sourceID = draft.sourceEventID,
+    /// Offers a task to the calendar, through the same confirmation sheet a
+    /// detected date goes through. Nothing is written until the reader
+    /// confirms it there.
+    private func addToCalendar(_ task: NoteTask) {
+        calendarDraft = CalendarEventDraft(task: task)
+    }
+
+    /// Puts a date into the task list as well, so it can be ticked off.
+    private func addAsTask(_ event: NoteEvent) {
+        guard let note else { return }
+        _Concurrency.Task {
+            _ = await store.addTaskFromDetection(
+                noteID: note.id,
+                text: event.title,
+                dueDate: event.startDate,
+                dueHasTime: !event.isAllDay
+            )
+            toast.show("Added to Tasks")
+        }
+    }
+
+    private func applyCalendarSave(_ outcome: CalendarSaveOutcome) {
+        let draft = outcome.draft
+        guard let note else { return }
+
+        // A task the reader put on the calendar stays a task — it is still
+        // theirs to tick off — and records where it went so it is never
+        // offered there a second time.
+        if let taskID = draft.sourceTaskID,
+           let task = (note.tasks ?? []).first(where: { $0.id == taskID }) {
+            task.dueDate = draft.startDate
+            task.dueHasTime = !draft.isAllDay
+            task.isInCalendar = true
+            task.calendarEventIdentifier = outcome.eventIdentifier
+            if let reminderIdentifier = outcome.reminderIdentifier {
+                task.isInReminders = true
+                task.reminderIdentifier = reminderIdentifier
+            }
+            toast.show(outcome.toastMessage)
+            return
+        }
+
+        guard let sourceID = draft.sourceEventID,
               let event = (note.events ?? []).first(where: { $0.id == sourceID }) else { return }
         event.title = draft.title
         event.startDate = draft.startDate
@@ -339,8 +391,87 @@ struct NoteDetailView: View {
         event.location = draft.location.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         event.notes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         event.isInCalendar = true
-        event.calendarEventIdentifier = identifier
-        toast.show("Added to Calendar")
+        event.calendarEventIdentifier = outcome.eventIdentifier
+        event.alertMinutesBefore = draft.alert.minutesBefore
+        if let reminderIdentifier = outcome.reminderIdentifier {
+            event.isInReminders = true
+            event.reminderIdentifier = reminderIdentifier
+        }
+        toast.show(outcome.toastMessage)
+    }
+
+    /// Files an event the reader already put on their calendar into Reminders
+    /// as well, due at the event's own time and alerting with whatever lead
+    /// the calendar entry was given — half an hour if it was given none.
+    private func remind(_ event: NoteEvent) {
+        let lead = event.alertMinutesBefore ?? EventAlertLead.suggested(isAllDay: event.isAllDay).minutesBefore
+        _Concurrency.Task {
+            let result = await reminderService.add(
+                title: event.title,
+                due: event.startDate,
+                notes: "From your notebook in \(Brand.appName).",
+                alertMinutesBefore: lead
+            )
+            switch result {
+            case .success(let identifier):
+                event.isInReminders = true
+                event.reminderIdentifier = identifier
+                toast.show("Reminder set")
+            case .failure(let error):
+                toast.show(error.message)
+            }
+        }
+    }
+
+    /// One extracted item: the row, then everything the reader can still do
+    /// with it, then the hairline under both.
+    ///
+    /// The actions sit *under* the row rather than beside it because there
+    /// are now up to three of them. Squeezed into the same line they either
+    /// clipped or crushed the item's own words, which is how "Add to
+    /// calendar" came to be a button nobody could find.
+    private func itemRow<Row: View, Actions: View>(
+        @ViewBuilder _ row: () -> Row,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            row()
+            FlowRow(spacing: 8) { actions() }
+                .padding(.bottom, 14)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(tokens.sep).frame(height: 0.5)
+        }
+    }
+
+    private func itemAction(
+        _ title: String,
+        icon: MemoraIcon,
+        perform: @escaping () -> Void
+    ) -> some View {
+        Button(action: perform) {
+            HStack(spacing: 6) {
+                Glyph(icon, size: 12)
+                Text(title).font(MemoraFont.caption).fontWeight(.medium)
+            }
+            .foregroundStyle(tokens.blue)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 7)
+            .glassCapsule(.g1, interactive: true)
+        }
+        .buttonStyle(ToolButtonStyle())
+        .accessibilityLabel(title)
+    }
+
+    /// Whether this date is already sitting in the reader's task list.
+    ///
+    /// Matched on the words rather than on a stored flag, because the task
+    /// may have come from the same sentence via the extractor's own mirroring
+    /// rather than from a tap here.
+    private func hasTask(for event: NoteEvent, in note: Note) -> Bool {
+        (note.tasks ?? []).contains {
+            $0.text.caseInsensitiveCompare(event.title) == .orderedSame
+        }
     }
 
     private func toggle(_ task: NoteTask) {

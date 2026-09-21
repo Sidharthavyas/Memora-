@@ -113,7 +113,7 @@ struct SearchView: View {
                     title: "Nothing to search yet",
                     message: "Once you've written a few pages, everything in them becomes searchable — including the words you wrote by hand."
                 )
-            } else {
+            } else if scope == .all {
                 Block(title: "Recent") {
                     VStack(spacing: 0) {
                         ForEach(Array(notes.prefix(6))) { note in
@@ -124,6 +124,29 @@ struct SearchView: View {
                                 badge: nil
                             ) {
                                 navigator.openNote(note.id, from: .search)
+                            }
+                        }
+                    }
+                }
+            } else if browsed.isEmpty {
+                // A filter with nothing behind it says what would fill it,
+                // the way every other empty state in Memora does.
+                EmptyStateView(
+                    icon: .search,
+                    title: emptyScopeTitle,
+                    message: emptyScopeMessage
+                )
+            } else {
+                Block(title: scope.title) {
+                    VStack(spacing: 0) {
+                        ForEach(browsed) { result in
+                            ResultRow(
+                                title: result.title,
+                                snippet: result.snippet,
+                                when: result.when,
+                                badge: nil
+                            ) {
+                                navigator.openNote(result.noteID, from: .search)
                             }
                         }
                     }
@@ -151,6 +174,34 @@ struct SearchView: View {
                     }
                 }
             }
+        }
+    }
+
+    /// What the selected filter holds, with nothing typed.
+    ///
+    /// Recomputed from the query rather than stored, so it follows notes
+    /// appearing and tasks being ticked off without a second code path.
+    private var browsed: [SearchResult] {
+        service.browse(scope: scope, in: notes)
+    }
+
+    private var emptyScopeTitle: String {
+        switch scope {
+        case .tasks:  return "No tasks yet"
+        case .events: return "No dates yet"
+        case .people: return "No names yet"
+        case .places: return "No places yet"
+        default:      return "Nothing here yet"
+        }
+    }
+
+    private var emptyScopeMessage: String {
+        switch scope {
+        case .tasks:  return "Write something that sounds like a job to do and it will show up here."
+        case .events: return "Write a day or a time beside something and Memora will offer it here."
+        case .people: return "Names Memora reads in your writing collect here."
+        case .places: return "Places attached to your dates collect here."
+        default:      return "Write a page and it becomes searchable, including the words you wrote by hand."
         }
     }
 

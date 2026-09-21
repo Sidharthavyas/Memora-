@@ -53,6 +53,41 @@ final class SearchServiceTests: XCTestCase {
         (try? context.fetch(FetchDescriptor<Note>())) ?? []
     }
 
+    // MARK: - Browsing a filter with nothing typed
+
+    /// A filter pill that only narrows a typed query does nothing at all
+    /// until you type, which is exactly how it read: tapping Tasks or People
+    /// left the same list of recent notes on screen and looked broken.
+
+    func testAFilterWithNothingTypedShowsWhatIsInIt() {
+        makeNote(title: "Kitchen", text: "hob wants 600 clear", tasks: ["Call the fitter"])
+        makeNote(title: "Standup", text: "notes from standup", events: ["Standup"])
+        makeNote(title: "Reading", text: "just some writing", people: ["Priya"])
+
+        XCTAssertEqual(
+            service.browse(scope: .tasks, in: allNotes).map(\.title), ["Kitchen"]
+        )
+        XCTAssertEqual(
+            service.browse(scope: .events, in: allNotes).map(\.title), ["Standup"]
+        )
+        XCTAssertEqual(
+            service.browse(scope: .people, in: allNotes).map(\.title), ["Reading"]
+        )
+        // Handwriting is every note that was read at all.
+        XCTAssertEqual(Set(service.browse(scope: .handwriting, in: allNotes).map(\.title)).count, 3)
+    }
+
+    func testBrowsingSaysWhatEachNoteHoldsRatherThanRepeatingItsTitle() {
+        makeNote(title: "Kitchen", text: "hob wants 600 clear", tasks: ["Call the fitter"])
+        let result = service.browse(scope: .tasks, in: allNotes).first
+        XCTAssertEqual(result?.snippet, "Call the fitter")
+    }
+
+    func testBrowsingAllIsLeftToTheRecentList() {
+        makeNote(title: "Kitchen", text: "hob wants 600 clear", tasks: ["Call the fitter"])
+        XCTAssertTrue(service.browse(scope: .all, in: allNotes).isEmpty)
+    }
+
     // MARK: - Basics
 
     func testFindsAMatchInRecognisedText() {
