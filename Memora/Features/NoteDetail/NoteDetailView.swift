@@ -40,6 +40,7 @@ struct NoteDetailView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var calendarDraft: CalendarEventDraft?
+    @State private var addingTask = false
 
     @Query private var matches: [Note]
     @Query(sort: \Note.updatedAt, order: .reverse) private var allNotes: [Note]
@@ -73,6 +74,14 @@ struct NoteDetailView: View {
         .sheet(item: $calendarDraft) { draft in
             CalendarConfirmationSheet(draft: draft) { outcome in
                 applyCalendarSave(outcome)
+            }
+        }
+        .sheet(isPresented: $addingTask) {
+            if let note {
+                AddTaskSheet(
+                    noteID: note.id,
+                    initialText: note.ocrStatus == .completed ? note.recognisedText : ""
+                )
             }
         }
     }
@@ -149,7 +158,11 @@ struct NoteDetailView: View {
                             itemRow {
                                 TaskRow(task: task, onToggle: { toggle(task) }, showsSeparator: false)
                             } actions: {
-                                if !task.isInReminders {
+                                // Only for a task the reader dated. Reminders
+                                // is given no alarm without one, so this would
+                                // otherwise promise a nudge and file something
+                                // silent.
+                                if !task.isInReminders, task.dueDate != nil {
                                     itemAction("Remind me", icon: .bell) { remind(task) }
                                 }
                                 if !task.isInCalendar {
@@ -279,6 +292,29 @@ struct NoteDetailView: View {
     @ViewBuilder
     private func recognisedTextSection(_ note: Note) -> some View {
         Block(title: note.sourceKind == .typed ? "Typed text" : "Recognised text") {
+            VStack(alignment: .leading, spacing: 16) {
+                recognisedTextBody(note)
+
+                // The way out when nothing was detected.
+                //
+                // Reading the writing and understanding it are two different
+                // jobs, and the second one declines far more often than the
+                // first fails: the extractor is conservative on purpose and
+                // the backend is allowed to find nothing. Without this, a note
+                // whose sentence was plainly an errand has no Tasks block, no
+                // Dates block and therefore no route to Reminders or Calendar
+                // at all. It is offered whatever the recognition did, because
+                // the reader can type when Memora couldn't read.
+                itemAction("Add as task", icon: .check) {
+                    addingTask = true
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func recognisedTextBody(_ note: Note) -> some View {
+        Group {
             if note.sourceKind == .typed {
                 Text(note.recognisedText)
                     .memoraRecognisedText()

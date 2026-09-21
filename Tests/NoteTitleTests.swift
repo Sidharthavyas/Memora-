@@ -121,4 +121,49 @@ final class NoteTitleTests: XCTestCase {
         let essay = String(repeating: "a long answer instead of a title ", count: 4)
         XCTAssertNil(NotebookStore.acceptableIntelligentTitle(essay))
     }
+    // MARK: - Writing that was read, but not read correctly
+
+    /// The reported case, exactly: "client meet on saturday", written in a
+    /// hand Vision merged into one run. It used to become the note's name and
+    /// follow the reader into Recent Notes, Search and the Timeline.
+    func testAMisreadingWithNoWordInItNeverBecomesTheTitle() {
+        XCTAssertEqual(
+            NotebookStore.derivedTitle(from: "clntmeetonday", fallback: "Untitled"),
+            "Untitled"
+        )
+    }
+
+    /// A page where one line survived recognition and another did not is
+    /// titled by the one that survived.
+    func testALegibleLineIsPreferredOverDebrisAboveIt() {
+        XCTAssertEqual(
+            NotebookStore.derivedTitle(
+                from: "clntmeetonday\nBudget review with Priya",
+                fallback: "Untitled"
+            ),
+            "Budget review with Priya"
+        )
+    }
+
+    /// Badly read is not the same as unreadable. The reader can see what this
+    /// says, so it keeps its place as the title.
+    func testPartiallyMisreadWritingIsStillGoodEnoughToNameANote() {
+        XCTAssertEqual(
+            NotebookStore.derivedTitle(from: "clnt meet on satrday", fallback: "Untitled"),
+            "Clnt meet on satrday"
+        )
+    }
+
+    /// The thing this must never do is refuse a name. No lexicon contains
+    /// "Nidhi" or "Ashford", and a notebook is mostly names.
+    func testNamesAreStillAllowedToTitleANote() {
+        for title in ["Nidhi", "Ashford review call", "Sid", "OS", "Venkataraman"] {
+            XCTAssertEqual(
+                NotebookStore.derivedTitle(from: title, fallback: "Untitled"),
+                title.prefix(1).uppercased() + title.dropFirst(),
+                "a real name was rejected as a misreading"
+            )
+        }
+    }
+
 }

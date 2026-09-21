@@ -442,10 +442,24 @@ actor NotebookStore {
             .filter { !$0.isEmpty }
         guard !lines.isEmpty else { return fallback }
 
-        // The first line that names something. Falling back to the first line
-        // at all matters: a note whose every line is a date is still better
-        // titled by that date than by "Untitled".
-        let chosen = lines.first(where: namesSomething) ?? lines[0]
+        // Lines with a word in them. A title is the one piece of derived text
+        // the reader sees everywhere — Recent Notes, Search, Timeline, the
+        // note itself — so it is the worst place for a reading nobody wrote.
+        // "client meet on saturday" read as "clntmeetonday" used to become the
+        // name of the note, and there was no way to tell from any list that it
+        // had happened.
+        let dictionary = NoteItemExtractor.WordChecker()
+        let legible = lines.filter { NoteItemExtractor.looksLikeLanguage($0, dictionary: dictionary) }
+
+        // The first legible line that names something. Falling back to the
+        // first legible line at all matters: a note whose every line is a date
+        // is still better titled by that date than by "Untitled".
+        guard let chosen = legible.first(where: namesSomething) ?? legible.first else {
+            // Nothing on this page reads as language. The writing is still
+            // here, the preview still shows it, and the note is still findable
+            // by date — but it is not going to be named after a misreading.
+            return fallback
+        }
         return clipTitle(sentence(of: chosen))
     }
 
@@ -1683,6 +1697,88 @@ actor NotebookStore {
         save("mark region unrecognised")
     }
 
+    /// Offers the reader a way to act on writing that was read perfectly well
+    /// and produced nothing.
+    ///
+    /// Recognition failing is one hole; classification declining is the other,
+    /// and it is the commoner one. `NoteItemExtractor` is conservative by
+    /// design and the backend is allowed to say nothing at all, so a plainly
+    /// written errand can end up with no task, no date, no detection and
+    /// therefore nothing on the page to tap — the reader's only route to
+    /// Reminders or Calendar is to leave Memora and type it out again.
+    ///
+    /// Exactly one of these exists in a document at a time, at the last place
+    /// the reader wrote. That is the whole reason it is safe: an offer on
+    /// every unclassified paragraph would be wallpaper within a page, and
+    /// wallpaper is indistinguishable from nothing.
+    ///
+    /// It creates nothing and asks nothing of the backend. It is a door.
+    func markNoteActionable(noteID: UUID, location: NotebookLocation) {
+        let noteDescriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
+        guard let note = try? modelContext.fetch(noteDescriptor).first else { return }
+
+        // Something was found after all — the door is not needed.
+        guard (note.tasks ?? []).isEmpty, (note.events ?? []).isEmpty else {
+            clearActionableMark(noteID: noteID)
+            return
+        }
+
+        let text = note.recognisedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count >= 3 else { return }
+
+        // Any other unresolved offer in this document steps aside, resolved
+        // rather than deleted so a reader who already dismissed one is not
+        // asked again about the same writing.
+        let existing = (try? modelContext.fetch(FetchDescriptor<MarginDetection>())) ?? []
+        for detection in existing
+        where detection.kind == .manual
+            && !detection.isResolved
+            && detection.noteID != noteID
+            && detection.location?.documentID == location.documentID {
+            modelContext.delete(detection)
+        }
+
+        addDetectionIfNeeded(
+            kind: .manual,
+            title: Self.openingLine(of: text),
+            subtitle: "Memora didn't find anything to do here. You can still make it a task.",
+            location: location,
+            noteID: noteID
+        )
+        save("offer manual action")
+    }
+
+    /// The first written line, verbatim.
+    ///
+    /// Deliberately not `clipTitle`, which is for display and ends in an
+    /// ellipsis. This string is the reader's own words on their way to being
+    /// a task they can edit, and an ellipsis pasted into a Reminders title is
+    /// Memora putting words in their mouth.
+    static func openingLine(of text: String) -> String {
+        let line = text
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? ""
+        return String(line.prefix(180))
+    }
+
+    /// Withdraws that offer once the note has something in it — the reader
+    /// made a task by hand, or a later reading found one.
+    func clearActionableMark(noteID: UUID) {
+        let descriptor = FetchDescriptor<MarginDetection>(
+            predicate: #Predicate { $0.noteID == noteID }
+        )
+        let detections = (try? modelContext.fetch(descriptor)) ?? []
+        var removed = false
+        for detection in detections where detection.kind == .manual {
+            modelContext.delete(detection)
+            removed = true
+        }
+        if removed { save("clear manual offer") }
+    }
+
     /// Withdraws that admission once the same place reads cleanly — the reader
     /// went over it again, or recognition simply did better on a second pass.
     func clearUnrecognisedMark(noteID: UUID) {
@@ -1765,6 +1861,16 @@ actor NotebookStore {
         let detections = (try? modelContext.fetch(descriptor)) ?? []
         return detections
             .filter { $0.location?.documentID == documentID }
+            .filter { detection in
+                // A manual offer is only ever an offer to fill a hole. Once
+                // the hole is filled — by a later reading, by the backend, or
+                // by the reader's own hand — it retires itself here rather
+                // than needing every writer of a task to remember to clear it.
+                guard detection.kind == .manual, let noteID = detection.noteID else { return true }
+                let noteDescriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })
+                guard let note = try? modelContext.fetch(noteDescriptor).first else { return false }
+                return (note.tasks ?? []).isEmpty && (note.events ?? []).isEmpty
+            }
             .map {
                 DetectionDescriptor(
                     id: $0.id,

@@ -172,6 +172,60 @@ final class NoteItemExtractorTests: XCTestCase {
         }
     }
 
+    /// A token sitting exactly as close to two different dates is not a
+    /// reading with a typo in it — it is two readings, and the repair pass has
+    /// no basis for choosing. It used to choose anyway, by array order: "jxn"
+    /// became January because "jan" is written above "jun" in the vocabulary,
+    /// and "san" became Saturday because "sat" is written above "sun". Both
+    /// are a wrong date that looks exactly like a right one.
+    func testAWordEquallyCloseToTwoDatesIsLeftAlone() {
+        let ambiguous = [
+            // One edit from both "jan" and "jun".
+            "invoice due 3 jxn",
+            // One edit from "sat", "sun" *and* "jan".
+            "gym 3 san"
+        ]
+        for line in ambiguous {
+            XCTAssertEqual(
+                NoteItemExtractor.repairDateWords(in: line), line,
+                "an ambiguous token was repaired to one of several equally likely dates"
+            )
+        }
+    }
+
+    /// Refusing ties must not refuse the abbreviations, which tie with the
+    /// words they stand for and mean the same day either way.
+    func testAnAbbreviationTyingWithItsOwnLongFormIsStillRepaired() {
+        // "thurs" is reachable from both "thur" and "thurs"; both are Thursday.
+        XCTAssertTrue(
+            NoteItemExtractor.repairDateWords(in: "standup thurxs 9am").lowercased().contains("thur"),
+            "a tie between two spellings of one day should still repair"
+        )
+        // And the ordinary single-candidate repairs are untouched.
+        XCTAssertTrue(
+            NoteItemExtractor.repairDateWords(in: "review on wednesdayy").lowercased().contains("wednesday")
+        )
+    }
+
+    /// The repair runs once per line; the dictionary it consults should not.
+    /// This is the shared-checker path, exercised against the same inputs the
+    /// per-line path is covered by above.
+    func testASharedDictionaryRepairsExactlyAsAPrivateOneDoes() {
+        let shared = NoteItemExtractor.WordChecker()
+        let lines = [
+            "pay the electricbty blll frdday",
+            "call mum tonlght 8pm",
+            "remind me to pay rent on 1 October",
+            "dentlst 12 Cug 3pm"
+        ]
+        for line in lines {
+            XCTAssertEqual(
+                NoteItemExtractor.repairDateWords(in: line, dictionary: shared),
+                NoteItemExtractor.repairDateWords(in: line)
+            )
+        }
+    }
+
     func testTwoRealWordsAreNeverGluedIntoADate() {
         // "to" + "pay" is one edit from "today". This turned "remind me to
         // pay rent on 1 October" into a task due this morning, with the words
@@ -682,6 +736,40 @@ final class NoteItemExtractorTests: XCTestCase {
         XCTAssertNil(NoteItemExtractor.reference(in: "this quarter was hard"))
         XCTAssertNil(NoteItemExtractor.reference(in: "buy milk"))
     }
+
+    // MARK: - Debris never becomes an item
+
+    /// A misreading has no business in the upcoming dates.
+    ///
+    /// The time is what made this reachable: a written "3pm" is recognised
+    /// perfectly even when the words beside it are not, so the line produced a
+    /// real, dated, confident event called "Clntmeetonday" — which is how a
+    /// misreading ends up on the reader's calendar strip under a name nobody
+    /// wrote. The date is genuine; the thing it is attached to is not.
+    func testAMisreadingBesideAGoodTimeStillProducesNoEvent() {
+        for line in ["clntmeetonday 3pm", "mtngwthashfrd 4pm", "clntmeetonday tomorrow 3pm"] {
+            let result = NoteItemExtractor.extract(from: line)
+            XCTAssertTrue(result.events.isEmpty, "'\(line)' became a dated event")
+            XCTAssertTrue(result.tasks.isEmpty, "'\(line)' became a task")
+        }
+    }
+
+    /// The same sentence, read well enough to be acted on, still produces its
+    /// item. This is the line the gate must not cross.
+    func testABadlyReadButReadableLineStillProducesItsItem() {
+        let result = NoteItemExtractor.extract(from: "call clnt on Saturday 3pm")
+        XCTAssertFalse(
+            result.tasks.isEmpty && result.events.isEmpty,
+            "a readable line was thrown away with the debris"
+        )
+    }
+
+    /// Names carry tasks. Refusing them would be worse than the bug.
+    func testATaskNamedOnlyForAPersonSurvives() {
+        let result = NoteItemExtractor.extract(from: "call Nidhi tomorrow")
+        XCTAssertFalse(result.tasks.isEmpty)
+    }
+
 }
 
 // MARK: - When both passes read the same writing
@@ -845,4 +933,5 @@ final class LocalAndAIMergeTests: XCTestCase {
             a.id
         )
     }
+
 }

@@ -178,6 +178,9 @@ struct NoteItemExtractor {
 
         var result = Result()
 
+        // One dictionary for the whole extraction. See `repairDateWords`.
+        let dictionary = WordChecker()
+
         // What the line before pointed at. Starts as whatever the writing
         // above this note left behind, and is replaced the moment this text
         // names a date of its own.
@@ -194,7 +197,7 @@ struct NoteItemExtractor {
             // Handwriting reaches here one character short of correct, and the
             // words that have to be exact are precisely the ones a date
             // detector reads. Repair those before detection, not after.
-            let body = repairDateWords(in: stripped)
+            let body = repairDateWords(in: stripped, dictionary: dictionary)
             guard body.count >= 3, body.count <= maxLineLength else { continue }
 
             let schedule = schedule(in: body, detector: detector, calendar: calendar)
@@ -202,6 +205,12 @@ struct NoteItemExtractor {
             // A bare date with nothing else on the line names no task and no
             // event. Keeping it would put "Tomorrow" in the reader's aside.
             guard subject.count >= 3 else { continue }
+            // And a subject with no word in it names nothing at all. A task
+            // called "clntmeetonday" is not a task the reader can act on; it
+            // is recognition debris wearing a task's clothes, and it reaches
+            // Today's Tasks, the upcoming dates and — through the note title —
+            // every list in the app.
+            guard looksLikeLanguage(subject, dictionary: dictionary) else { continue }
 
             let scanned = normalised(body)
             let isTask = looksLikeTask(
@@ -637,10 +646,20 @@ struct NoteItemExtractor {
     ///     date word, so "tom orrow" becomes "tomorrow" while "on 2" does not
     ///     become anything
     static func repairDateWords(in line: String) -> String {
+        repairDateWords(in: line, dictionary: WordChecker())
+    }
+
+    /// The same repair, given a dictionary to share.
+    ///
+    /// `UITextChecker` loads the system lexicon when it is created, and the
+    /// public entry point above built one per *line*. A twelve-line note paid
+    /// for twelve of them, and the catch-up pass that re-reads a whole
+    /// notebook paid for one per line of every note in it. One per extraction
+    /// is the right granularity: still a single thread, still never shared
+    /// across actors, and no longer proportional to how much the reader wrote.
+    static func repairDateWords(in line: String, dictionary: WordChecker) -> String {
         var tokens = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
         guard !tokens.isEmpty else { return line }
-
-        let dictionary = WordChecker()
 
         // Pass one: rejoin a date word that recognition broke in two.
         var joined: [String] = []
@@ -690,6 +709,57 @@ struct NoteItemExtractor {
         return tokens.joined(separator: " ")
     }
 
+    // MARK: - Legibility
+
+    /// Longest a lowercase token can be and still be taken on trust as a word
+    /// the dictionary simply does not know.
+    ///
+    /// Names are the reason this exists at all — "Nidhi", "Priya", "Arjun" are
+    /// not in any lexicon and never will be. They are also short. Recognition
+    /// debris is long, because it is two or three words welded together.
+    private static let unknownWordCeiling = 9
+
+    /// Whether a line reads as language rather than as debris.
+    ///
+    /// This is the gap between "recognition returned nothing" and "recognition
+    /// returned something". The first has been handled all along — an empty
+    /// reading raises the "Not recognised" glyph and the writing stands. The
+    /// second was not handled at all: Vision hands back a confident string for
+    /// almost any mark, so "client meet on saturday" comes back as
+    /// "clntmeetonday", and that string then became the note's title, the text
+    /// of a task and the name of an event. The reader ends up with their own
+    /// notebook showing them a word nobody wrote.
+    ///
+    /// What counts as reading: one token that the dictionary knows, or names a
+    /// date, or carries a digit, or is short enough to be a name, or is
+    /// capitalised the way a name is. One is enough — "clnt meet on satrday"
+    /// is badly read but perfectly readable, and refusing it would throw away
+    /// far more than it saved.
+    ///
+    /// Its limit, stated plainly: debris that happens to be capitalised, or
+    /// short, passes. This catches the common shape — a long lowercase run
+    /// with no word in it — and does not pretend to catch every case.
+    static func looksLikeLanguage(_ line: String, dictionary: WordChecker) -> Bool {
+        let tokens = line
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+            .filter { $0.contains(where: \.isLetter) }
+        guard !tokens.isEmpty else { return false }
+        return tokens.contains { reads($0, dictionary: dictionary) }
+    }
+
+    private static func reads(_ token: String, dictionary: WordChecker) -> Bool {
+        // A quantity or a date, not debris.
+        if token.contains(where: \.isNumber) { return true }
+        if dateVocabulary.contains(token.lowercased()) { return true }
+        if dictionary.isRealWord(token) { return true }
+        if token.count <= unknownWordCeiling { return true }
+        // A long token the dictionary rejects is debris unless it is shaped
+        // like a proper noun, which is the one kind of long word no lexicon
+        // will ever contain.
+        return token.first?.isUppercase ?? false
+    }
+
     /// Shortest date word two fragments are allowed to be joined into.
     ///
     /// Rejoining is for a long word recognition tore in half — "tom orrow",
@@ -723,24 +793,61 @@ struct NoteItemExtractor {
         return !dictionary.isRealWord(left) || !dictionary.isRealWord(right)
     }
 
-    /// The date word within `distance` edits of `candidate`, if exactly one is
-    /// close enough to be worth trusting.
+    /// The date word within `distance` edits of `candidate` — but only when
+    /// exactly one date is that close.
+    ///
+    /// The "exactly one" is the whole point, and it used to be a claim this
+    /// function made in its comment and not in its code. Scanning the
+    /// vocabulary in order and keeping the first best match means a token
+    /// sitting equidistant between two different dates is resolved by where
+    /// those dates happen to sit in an array literal: "3 jxn" became 3
+    /// January because "jan" is listed above "jun", and "3 san" became
+    /// Saturday because "sat" is listed above "sun". Either could be what the
+    /// reader wrote, and silently picking one produces the failure this whole
+    /// file is built to avoid — not a missing date, but a confidently wrong
+    /// one that looks exactly like a right one.
+    ///
+    /// So a genuine tie now repairs nothing, and the reader keeps the word
+    /// they actually wrote.
     private static func closestDateWord(to candidate: String, allowingDistance distance: Int) -> String? {
         let lowered = candidate.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
         guard lowered.count >= 3 else { return nil }
 
         var best: (word: String, distance: Int)?
+        var isAmbiguous = false
+
         for word in dateVocabulary {
             // Comparing words of wildly different lengths wastes time and
             // invites nonsense matches.
             guard abs(word.count - lowered.count) <= distance else { continue }
             let edits = editDistance(lowered, word, limit: distance)
             guard edits <= distance else { continue }
-            if let current = best, current.distance <= edits { continue }
-            best = (word, edits)
+
+            guard let current = best else {
+                best = (word, edits)
+                continue
+            }
+            if edits < current.distance {
+                best = (word, edits)
+                isAmbiguous = false
+            } else if edits == current.distance, !namesTheSameDate(current.word, word) {
+                isAmbiguous = true
+            }
         }
-        guard let best, best.distance > 0 || lowered != best.word else { return best?.word }
+
+        guard let best, !isAmbiguous else { return nil }
         return best.word
+    }
+
+    /// Whether two vocabulary words are two spellings of one date.
+    ///
+    /// Every abbreviation in the vocabulary is a prefix of the word it stands
+    /// for — "thu"/"thur"/"thurs"/"thursday", "sep"/"sept"/"september" — so a
+    /// tie between them is not an ambiguity to refuse; it is the same answer
+    /// arrived at twice. "jan"/"jun" and "sat"/"sun" share no such prefix and
+    /// stay ambiguous, which is exactly right.
+    private static func namesTheSameDate(_ a: String, _ b: String) -> Bool {
+        a.hasPrefix(b) || b.hasPrefix(a)
     }
 
     /// Levenshtein, abandoned as soon as it exceeds `limit`.
@@ -748,6 +855,10 @@ struct NoteItemExtractor {
         let first = Array(a)
         let second = Array(b)
         if abs(first.count - second.count) > limit { return limit + 1 }
+        // An empty side has no inner loop to run, and `1...0` is a trap, not a
+        // no-op. Callers guard against this today; the guard belongs here.
+        if first.isEmpty { return second.count }
+        if second.isEmpty { return first.count }
 
         var previous = Array(0...second.count)
         var current = [Int](repeating: 0, count: second.count + 1)
@@ -771,10 +882,18 @@ struct NoteItemExtractor {
 
     /// Asks the system dictionary whether a token is a real English word.
     ///
-    /// One checker per repair pass: `UITextChecker` is not documented as
-    /// thread-safe, and this runs on the recognition actor rather than the
-    /// main one.
-    private struct WordChecker {
+    /// `UITextChecker` is `Sendable`, so an instance may cross threads; what it
+    /// must not be is *plentiful*, because creating one loads the system
+    /// lexicon. `extract` makes exactly one and passes it down every line it
+    /// reads.
+    ///
+    /// The SDK also marks it main-actor-isolated, as part of UIKit's blanket
+    /// annotation rather than a threading requirement, and extraction runs off
+    /// the main actor on purpose — it is downstream of ink and must never
+    /// contend with the pen. That mismatch is the `[#ActorIsolatedCall]`
+    /// warning on `isRealWord`, and it is one of the codebase's pre-existing
+    /// Swift 6 items rather than anything specific to this pass.
+    struct WordChecker {
         #if canImport(UIKit)
         private let checker = UITextChecker()
         #endif

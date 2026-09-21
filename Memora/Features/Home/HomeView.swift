@@ -332,7 +332,11 @@ struct HomeView: View {
                                 // them without offering to do anything with
                                 // them.
                                 FlowRow(spacing: 6) {
-                                    if !task.isInReminders {
+                                    // A dated task only. Reminders attaches no
+                                    // alarm without a time, so offering this on
+                                    // an undated one files something that never
+                                    // speaks up.
+                                    if !task.isInReminders, task.dueDate != nil {
                                         taskAction("Remind me", icon: .bell) { remind(task) }
                                     }
                                     if !task.isInCalendar {
