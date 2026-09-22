@@ -6,14 +6,27 @@
 //
 //  Structure
 //  ---------
-//      sheetShadow                        — the sheet's shadow, nothing else
-//      UIScrollView                       — the sheet: owns scrolling, rounded
+//      sheetShadow                        — the book's shadow, nothing else
+//      UIScrollView                       — the book: owns scrolling, rounded
 //                                           at the top, clipped, in points
 //        └ zoomHost                       — sized paperWidth·s × contentHeight·s
 //            └ paperContainer             — sized paperWidth × contentHeight
 //                 (anchor 0,0 · scaled by s)
-//                 ├ ruled paper pattern   — tiled, O(1) memory, never glass
+//                 ├ PaperView ×3          — one ruled sheet per live page
 //                 └ SegmentCanvasView ×3  — live PencilKit canvases, recycled
+//
+//  Pages, not a scroll
+//  -------------------
+//  The paper used to be one continuous tiled surface running the whole height
+//  of the document, with the canvases butted edge to edge beneath it. The
+//  boundary between two canvases therefore fell in the middle of unbroken
+//  paper, where nobody could see it and everybody wrote across it.
+//
+//  Now each page gets its own `PaperView`, sized to that page and separated
+//  from its neighbours by `NotebookGeometry.pageGutter` of bare desk. The
+//  canvases clip to their own sheet. A page boundary is a thing you can see,
+//  and there is nothing to write on between two pages, so the question of
+//  what happens when you write across one stops arising.
 //
 //  `paperContainer` is in *notebook units* and is scaled by a top-left
 //  anchored layer transform. That is the whole reason handwriting survives
@@ -69,7 +82,9 @@ final class NotebookHostController: UIViewController {
 
     private let scrollView = UIScrollView()
     private let zoomHost = UIView()
-    private let paperContainer = PaperView()
+    /// The desk the pages sit on. Holds no paper of its own — every sheet is
+    /// a `PaperView` in `livePapers`, and what shows between them is this.
+    private let paperContainer = UIView()
 
     /// Draws the segment boundaries and each live canvas's input state over
     /// the page. Added only while the Settings switch is on, never takes a
@@ -81,6 +96,11 @@ final class NotebookHostController: UIViewController {
     /// the rounded corners, and a clipping view cannot draw a shadow outside
     /// itself, so the two jobs need two views.
     private let sheetShadow = UIView()
+
+    /// One ruled sheet per live page, keyed the same way as the canvases.
+    /// Pooled for the same reason: scrolling must not allocate.
+    private var livePapers: [UUID: PaperView] = [:]
+    private var paperPool: [PaperView] = []
 
     /// Live canvases, keyed by the segment they are currently bound to.
     private var liveCanvases: [UUID: SegmentCanvasView] = [:]
@@ -241,11 +261,16 @@ final class NotebookHostController: UIViewController {
         zoomHost.frame = CGRect(origin: .zero, size: scaledSize)
         scrollView.contentSize = scaledSize
 
-        paperContainer.apply(
-            paper: UIColor(MemoraTokens(appearance).paper),
-            rule: UIColor(MemoraTokens(appearance).rule),
-            zoomScale: scale
-        )
+        for (id, paper) in livePapers {
+            guard let segment = engine.segment(withID: id) else { continue }
+            paper.frame = frame(forSegmentIndex: segment.index)
+            paper.apply(
+                paper: UIColor(MemoraTokens(appearance).paper),
+                rule: UIColor(MemoraTokens(appearance).rule),
+                edge: UIColor(MemoraTokens(appearance).paperEdge),
+                zoomScale: scale
+            )
+        }
 
         for (id, canvas) in liveCanvases {
             guard let segment = engine.segment(withID: id) else { continue }
@@ -351,9 +376,25 @@ final class NotebookHostController: UIViewController {
         for id in textIDsToRetire {
             if let textView = liveTextViews.removeValue(forKey: id) { retire(textView) }
         }
+        let paperIDsToRetire = livePapers.keys.filter { !wantedIDs.contains($0) }
+        for id in paperIDsToRetire {
+            if let paper = livePapers.removeValue(forKey: id) { retire(paper) }
+        }
 
         // Bring in canvases that have entered it.
         for segment in wanted where liveCanvases[segment.id] == nil {
+            // The sheet first, so it is behind everything that goes on it.
+            let paper = dequeuePaper()
+            paper.frame = frame(forSegmentIndex: segment.index)
+            paper.apply(
+                paper: UIColor(MemoraTokens(appearance).paper),
+                rule: UIColor(MemoraTokens(appearance).rule),
+                edge: UIColor(MemoraTokens(appearance).paperEdge),
+                zoomScale: scale
+            )
+            paperContainer.addSubview(paper)
+            livePapers[segment.id] = paper
+
             let canvas = dequeueCanvas()
             canvas.frame = frame(forSegmentIndex: segment.index)
             paperContainer.addSubview(canvas)
@@ -428,7 +469,11 @@ final class NotebookHostController: UIViewController {
         }
         .sorted { $0.segmentIndex < $1.segmentIndex }
 
-        overlay.update(states: states, totalHeight: view.bounds.height)
+        overlay.update(
+            states: states,
+            totalHeight: view.bounds.height,
+            gutterHeight: NotebookGeometry.pageGutter * scale
+        )
     }
 
     private func install(segment: NotebookEngine.LiveSegment, into canvas: SegmentCanvasView) {
@@ -465,6 +510,11 @@ final class NotebookHostController: UIViewController {
         )
     }
 
+    private func dequeuePaper() -> PaperView {
+        if let reused = paperPool.popLast() { return reused }
+        return PaperView(frame: .zero)
+    }
+
     private func dequeueCanvas() -> SegmentCanvasView {
         if let reused = canvasPool.popLast() { return reused }
         let canvas = SegmentCanvasView(frame: .zero)
@@ -491,6 +541,11 @@ final class NotebookHostController: UIViewController {
         }
         canvas.removeFromSuperview()
         if canvasPool.count < 4 { canvasPool.append(canvas) }
+    }
+
+    private func retire(_ paper: PaperView) {
+        paper.removeFromSuperview()
+        if paperPool.count < 4 { paperPool.append(paper) }
     }
 
     private func retire(_ textView: SegmentTextView) {
@@ -570,15 +625,26 @@ final class NotebookHostController: UIViewController {
 
     private func applyAppearance() {
         let tokens = MemoraTokens(appearance)
-        scrollView.backgroundColor = UIColor(tokens.paper)
-        sheetShadow.backgroundColor = UIColor(tokens.paper)
-        // The app's own background is what the sheet sits on.
+        // The scroll view is the desk the pages lie on, not a page itself.
+        // It has to be the desk colour rather than paper, because what shows
+        // through the gutter between two pages is exactly this.
+        scrollView.backgroundColor = UIColor(tokens.bg)
+        sheetShadow.backgroundColor = UIColor(tokens.bg)
+        paperContainer.backgroundColor = .clear
+        // The app's own background is what the book sits on.
         view.backgroundColor = UIColor(tokens.bg)
         // A hairline edge, the same one every other surface in Memora has.
         scrollView.layer.borderWidth = 0.5
         scrollView.layer.borderColor = UIColor(tokens.paperEdge).cgColor
         sheetShadow.layer.shadowOpacity = appearance.isDark ? 0.34 : 0.10
-        paperContainer.apply(paper: UIColor(tokens.paper), rule: UIColor(tokens.rule), zoomScale: scale)
+        for paper in livePapers.values {
+            paper.apply(
+                paper: UIColor(tokens.paper),
+                rule: UIColor(tokens.rule),
+                edge: UIColor(tokens.paperEdge),
+                zoomScale: scale
+            )
+        }
         let textInk = UIColor(tokens.ink)
         for (id, textView) in liveTextViews {
             let style = engine.segment(withID: id)?.typedTextStyle ?? .default
@@ -724,6 +790,38 @@ extension NotebookHostController: UIScrollViewDelegate {
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         if !decelerate { engine.recordViewedLocation() }
+    }
+
+    /// Snaps a flick that was going to land near a page boundary onto that
+    /// boundary, so turning a page feels like turning a page.
+    ///
+    /// Deliberately *not* `isPagingEnabled`. A page is 2304 units tall and the
+    /// viewport is nowhere near that on any device, so hard paging would make
+    /// the bottom two thirds of every page a place the notebook refuses to
+    /// rest — the reader could not stop and read what they had written. So the
+    /// snap only applies inside a band around each page top; anywhere else a
+    /// scroll is just a scroll, and reading down a long page is untouched.
+    func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity velocity: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        guard scale > 0 else { return }
+        let projectedUnits = targetContentOffset.pointee.y / scale
+        let pageCount = max(1, engine.segments.count)
+        let nearestTop = NotebookGeometry.nearestPageTop(
+            toGlobalY: projectedUnits,
+            pageCount: pageCount
+        )
+
+        // A quarter of a screen. Wide enough that an ordinary flick toward the
+        // next page completes into it, narrow enough that it never takes over
+        // a deliberate scroll into the middle of a page.
+        let band = viewportHeightUnits() * 0.25
+        guard abs(projectedUnits - nearestTop) <= band else { return }
+
+        let maxOffset = max(0, scrollView.contentSize.height - scrollView.bounds.height)
+        targetContentOffset.pointee.y = min(max(0, nearestTop * scale), maxOffset)
     }
 }
 

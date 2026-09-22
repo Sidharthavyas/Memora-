@@ -45,10 +45,10 @@ final class NotebookEngineTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(engine.segmentOrder.count, NotebookGeometry.initialSegmentCount)
     }
 
-    func testContentHeightMatchesTheSegmentCount() {
+    func testContentHeightMatchesThePageCount() {
         XCTAssertEqual(
             engine.contentHeight,
-            NotebookGeometry.segmentHeight * CGFloat(engine.segmentOrder.count)
+            NotebookGeometry.contentHeight(segmentCount: engine.segmentOrder.count)
         )
     }
 
@@ -136,7 +136,7 @@ final class NotebookEngineTests: XCTestCase {
         XCTAssertNotNil(jump)
         XCTAssertEqual(
             jump?.globalY,
-            NotebookGeometry.segmentHeight * 2 + 1400
+            NotebookGeometry.segmentTop(index: 2) + 1400
         )
     }
 
@@ -154,7 +154,7 @@ final class NotebookEngineTests: XCTestCase {
         _ = await engine.requestContinueWriting()
         let jump = engine.consumeJump()
 
-        XCTAssertEqual(jump?.globalY, NotebookGeometry.segmentHeight + 800)
+        XCTAssertEqual(jump?.globalY, NotebookGeometry.segmentTop(index: 1) + 800)
     }
 
     // MARK: - Go to note
@@ -171,7 +171,7 @@ final class NotebookEngineTests: XCTestCase {
         XCTAssertTrue(engine.requestJump(to: location, focus: true))
 
         let jump = engine.consumeJump()
-        XCTAssertEqual(jump?.globalY, NotebookGeometry.segmentHeight * 2 + 300)
+        XCTAssertEqual(jump?.globalY, NotebookGeometry.segmentTop(index: 2) + 300)
         XCTAssertEqual(jump?.height, 400)
         // The jump asks for focus; the highlight itself belongs to the scroll
         // host, which turns it on once the scroll has actually landed. The

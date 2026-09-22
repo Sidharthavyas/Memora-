@@ -32,7 +32,7 @@ final class NotebookLocationTests: XCTestCase {
 
         let resolved = location.resolveGlobalY(segmentOrder: segments)
 
-        XCTAssertEqual(resolved, NotebookGeometry.segmentHeight * 3 + 120)
+        XCTAssertEqual(resolved, NotebookGeometry.pageStride * 3 + 120)
     }
 
     func testResolutionFailsClosedForUnknownSegment() {
@@ -81,16 +81,16 @@ final class NotebookLocationTests: XCTestCase {
         let before = location.resolveGlobalY(segmentOrder: segments)
         let after = location.resolveGlobalY(segmentOrder: [UUID()] + segments)
 
-        XCTAssertEqual(before, NotebookGeometry.segmentHeight * 2 + 300)
-        XCTAssertEqual(after, NotebookGeometry.segmentHeight * 3 + 300)
-        XCTAssertEqual(after! - before!, NotebookGeometry.segmentHeight)
+        XCTAssertEqual(before, NotebookGeometry.pageStride * 2 + 300)
+        XCTAssertEqual(after, NotebookGeometry.pageStride * 3 + 300)
+        XCTAssertEqual(after! - before!, NotebookGeometry.pageStride)
     }
 
     // MARK: - Round trips
 
     func testGlobalYRoundTripsThroughLocation() {
         let segments = order(8)
-        let globalY: CGFloat = NotebookGeometry.segmentHeight * 5 + 913.5
+        let globalY: CGFloat = NotebookGeometry.pageStride * 5 + 913.5
 
         let location = NotebookLocation.fromGlobalY(
             globalY,
@@ -103,12 +103,12 @@ final class NotebookLocationTests: XCTestCase {
         XCTAssertEqual(location!.resolveGlobalY(segmentOrder: segments)!, globalY, accuracy: 0.001)
     }
 
-    func testRoundTripAtSegmentBoundary() {
+    func testRoundTripAtAPageTop() {
         let segments = order(4)
-        // Exactly on a seam: must land at the top of the *next* segment, not
-        // at the bottom of the previous one, so a note written on the first
-        // line of a segment is anchored there.
-        let globalY = NotebookGeometry.segmentHeight * 2
+        // Exactly on a page's top edge: must land at the top of *that* page,
+        // not at the bottom of the one before, so a note written on the first
+        // line of a page is anchored there.
+        let globalY = NotebookGeometry.pageStride * 2
 
         let location = NotebookLocation.fromGlobalY(
             globalY,
@@ -118,6 +118,26 @@ final class NotebookLocationTests: XCTestCase {
 
         XCTAssertEqual(location?.segmentID, segments[2])
         XCTAssertEqual(location?.offsetY, 0)
+    }
+
+    func testAPointInTheGutterBelongsToThePageAbove() {
+        let segments = order(4)
+        // The gutter is bare desk between two sheets. Nothing can be written
+        // there, but a scroll position can land in it — and the page it
+        // belongs to is the one it just fell off, at that page's bottom edge.
+        // Anything else would have the page rail name a page the reader has
+        // not reached while the page they are looking at fills the screen.
+        let inGutter = NotebookGeometry.segmentBottom(index: 1)
+            + NotebookGeometry.pageGutter / 2
+
+        let location = NotebookLocation.fromGlobalY(
+            inGutter,
+            documentID: documentID,
+            segmentOrder: segments
+        )
+
+        XCTAssertEqual(location?.segmentID, segments[1])
+        XCTAssertEqual(location?.offsetY, NotebookGeometry.segmentHeight)
     }
 
     func testRangeResolutionCoversWholeNote() {
@@ -132,8 +152,8 @@ final class NotebookLocationTests: XCTestCase {
         let range = location.resolveGlobalRange(segmentOrder: segments)
 
         XCTAssertNotNil(range)
-        XCTAssertEqual(range!.lowerBound, NotebookGeometry.segmentHeight * 4 + 200)
-        XCTAssertEqual(range!.upperBound, NotebookGeometry.segmentHeight * 4 + 660)
+        XCTAssertEqual(range!.lowerBound, NotebookGeometry.pageStride * 4 + 200)
+        XCTAssertEqual(range!.upperBound, NotebookGeometry.pageStride * 4 + 660)
     }
 
     // MARK: - Persistence
@@ -173,11 +193,64 @@ final class NotebookLocationTests: XCTestCase {
 final class NotebookGeometryTests: XCTestCase {
 
     func testSegmentHeightIsAnExactMultipleOfTheRuleHeight() {
-        // If this ever stops being exact, ruled lines will visibly break at
-        // every segment seam.
+        // If this ever stops being exact, the ruling will start at a different
+        // place on every page.
         let rules = NotebookGeometry.segmentHeight / NotebookGeometry.ruleHeight
         XCTAssertEqual(rules, CGFloat(NotebookGeometry.rulesPerSegment))
         XCTAssertEqual(rules.truncatingRemainder(dividingBy: 1), 0)
+    }
+
+    func testPageStrideIsAnExactMultipleOfTheRuleHeight() {
+        // The gutter is two ruled lines tall precisely so this holds. Anything
+        // that lays ruling out against a global Y — the PDF and PNG exports do
+        // — drifts by a fraction of a line on every page if it ever stops.
+        let stride = NotebookGeometry.pageStride / NotebookGeometry.ruleHeight
+        XCTAssertEqual(stride.truncatingRemainder(dividingBy: 1), 0)
+    }
+
+    func testPagesAreSeparatedByRealEmptySpace() {
+        // The whole point of the page model: there is a gap between the bottom
+        // of one page's paper and the top of the next one's, and nothing at
+        // all can be drawn in it.
+        let gap = NotebookGeometry.segmentTop(index: 4)
+            - NotebookGeometry.segmentBottom(index: 3)
+        XCTAssertEqual(gap, NotebookGeometry.pageGutter)
+        XCTAssertGreaterThan(gap, 0)
+    }
+
+    func testSplitClampsAPointInTheGutterToThePaperEdge() {
+        let index = 6
+        for offset in stride(from: 1, through: Int(NotebookGeometry.pageGutter), by: 8) {
+            let y = NotebookGeometry.segmentBottom(index: index) + CGFloat(offset)
+            let split = NotebookGeometry.split(globalY: y)
+            XCTAssertEqual(split.index, index)
+            XCTAssertEqual(split.y, NotebookGeometry.segmentHeight, accuracy: 0.0001)
+        }
+    }
+
+    func testNearestPageTopSnapsWithinTheBook() {
+        let count = 5
+        // Just past a page top snaps back to it; just short of the next one
+        // snaps forward.
+        XCTAssertEqual(
+            NotebookGeometry.nearestPageTop(
+                toGlobalY: NotebookGeometry.segmentTop(index: 2) + 40,
+                pageCount: count
+            ),
+            NotebookGeometry.segmentTop(index: 2)
+        )
+        XCTAssertEqual(
+            NotebookGeometry.nearestPageTop(
+                toGlobalY: NotebookGeometry.segmentTop(index: 3) - 40,
+                pageCount: count
+            ),
+            NotebookGeometry.segmentTop(index: 3)
+        )
+        // And never past the end of the book.
+        XCTAssertEqual(
+            NotebookGeometry.nearestPageTop(toGlobalY: 10_000_000, pageCount: count),
+            NotebookGeometry.segmentTop(index: count - 1)
+        )
     }
 
     func testSplitAndSegmentTopAreInverses() {
@@ -190,19 +263,29 @@ final class NotebookGeometryTests: XCTestCase {
     }
 
     func testContentHeightGrowsLinearly() {
+        // Ten pages and the nine gutters between them. The notebook ends at
+        // the last page's bottom edge, not at a strip of empty desk below it.
         XCTAssertEqual(
             NotebookGeometry.contentHeight(segmentCount: 10),
-            NotebookGeometry.segmentHeight * 10
+            NotebookGeometry.pageStride * 10 - NotebookGeometry.pageGutter
+        )
+        XCTAssertEqual(
+            NotebookGeometry.contentHeight(segmentCount: 1),
+            NotebookGeometry.segmentHeight
         )
     }
 
-    func testNoFixedPaperRatioExists() {
-        // There is no aspect ratio, no page count and no maximum. The only
-        // thing that determines the notebook's height is how many segments
-        // exist, and that number only ever goes up.
+    func testNoMaximumNotebookLengthExists() {
+        // There is no page count and no maximum. The only thing that
+        // determines the notebook's height is how many pages exist, and that
+        // number only ever goes up.
         let small = NotebookGeometry.contentHeight(segmentCount: 3)
         let large = NotebookGeometry.contentHeight(segmentCount: 4000)
         XCTAssertGreaterThan(large, small)
-        XCTAssertEqual(large / small, 4000.0 / 3.0, accuracy: 0.0001)
+        XCTAssertEqual(
+            large - small,
+            NotebookGeometry.pageStride * (4000 - 3),
+            accuracy: 0.0001
+        )
     }
 }

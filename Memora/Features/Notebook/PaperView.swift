@@ -10,9 +10,14 @@
 //  is where it is enforced.
 //
 //  The ruled lines are drawn as a tiled pattern rather than as N line views,
-//  because the notebook is unbounded: a view-per-rule would mean an unbounded
-//  view count. A one-tile pattern is O(1) memory no matter how far the user
-//  writes, and Core Graphics tiles it on the GPU.
+//  because a page is 36 rules tall and there is no reason to spend 36 views
+//  on it. A one-tile pattern is O(1) memory and Core Graphics tiles it on the
+//  GPU.
+//
+//  One of these is one *page*. It is sized to a single page and pooled by the
+//  scroll host exactly like the canvases are, so what lies between two of them
+//  is the desk rather than more paper — which is the whole reason a page
+//  boundary is now something the reader can see.
 //
 
 import UIKit
@@ -24,17 +29,29 @@ final class PaperView: UIView {
     /// Scale at which the tile was last rendered, so lines stay crisp on zoom.
     private var renderedScale: CGFloat = 0
 
+    /// Radius of a page's corners, in notebook units. Small: a sheet of paper
+    /// is not a card. The container's scale transform applies to this like
+    /// everything else, so it stays proportional at every zoom level.
+    private static let cornerRadius: CGFloat = 10
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isOpaque = true
         clipsToBounds = true
         layer.masksToBounds = true
+        layer.cornerCurve = .continuous
+        layer.cornerRadius = Self.cornerRadius
+        // A hairline edge rather than a drop shadow: the pattern needs
+        // `masksToBounds`, and a masked layer cannot cast one. In notebook
+        // units, so it scales with the page.
+        layer.borderWidth = 1
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     /// Applies the resolved paper + rule tokens.
-    func apply(paper: UIColor, rule: UIColor, zoomScale: CGFloat) {
+    func apply(paper: UIColor, rule: UIColor, edge: UIColor, zoomScale: CGFloat) {
+        layer.borderColor = edge.cgColor
         let scale = max(1, zoomScale) * (window?.screen.scale ?? UIScreen.main.scale)
         let changed = paper != paperColor || rule != ruleColor || abs(scale - renderedScale) > 0.25
         paperColor = paper
@@ -45,9 +62,9 @@ final class PaperView: UIView {
     }
 
     /// One tile of ruled paper, exactly `ruleHeight` notebook units tall with
-    /// the line positioned so that the first rule of the document lands on
-    /// `NotebookGeometry.ruleOffset` — and therefore every rule in every
-    /// segment lines up, across every seam, forever.
+    /// the line positioned so that the first rule of a page lands on
+    /// `NotebookGeometry.ruleOffset` — and therefore every page carries the
+    /// same top margin and the same ruling, forever.
     /// Internal rather than private so a test can read its pixels. This tile
     /// has already shipped two bugs that were invisible in code review and
     /// obvious in a screenshot.

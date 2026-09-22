@@ -29,6 +29,8 @@ actor NotebookStore {
         let typedText: String
         let typedTextStyle: TypedTextStyle
         let hasContent: Bool
+        /// Start of the day this page belongs to, or `nil` for blank runway.
+        var dayStart: Date? = nil
     }
 
     struct SegmentWrite: Sendable {
@@ -191,9 +193,48 @@ actor NotebookStore {
                 index: $0.index,
                 typedText: $0.typedText,
                 typedTextStyle: $0.typedTextStyle,
-                hasContent: $0.hasContent
+                hasContent: $0.hasContent,
+                dayStart: $0.dayStart
             )
         }
+    }
+
+    /// Files a page under a day. Called the first time a page takes ink.
+    ///
+    /// Deliberately refuses to move a page that already has a day. The date on
+    /// a page is the day it was started, and a page the reader comes back to
+    /// next week is still the page they started on Tuesday.
+    @discardableResult
+    func recordSegmentDay(segmentID: UUID, dayStart: Date) -> Bool {
+        let descriptor = FetchDescriptor<NotebookSegment>(
+            predicate: #Predicate { $0.id == segmentID }
+        )
+        guard let segment = try? modelContext.fetch(descriptor).first,
+              segment.dayStart == nil else { return false }
+        segment.dayStart = dayStart
+        save("date page \(segment.index)")
+        return true
+    }
+
+    /// Gives every page written before this build a day, so a notebook that
+    /// existed before pages had dates still reads as a dated book rather than
+    /// as one undated block followed by today.
+    ///
+    /// `updatedAt` is the only evidence available — the store never recorded
+    /// when a page was *started* — so a page that was revisited is filed under
+    /// the last day it was touched. That is a guess, and it is made exactly
+    /// once: every page written from here on is dated by its first stroke.
+    @discardableResult
+    func backfillSegmentDays(documentID: UUID, timeZone: TimeZone = .current) -> Int {
+        guard let document = document(documentID) else { return 0 }
+        var dated = 0
+        for segment in document.orderedSegments
+        where segment.dayStart == nil && (segment.hasContent || !segment.typedText.isEmpty) {
+            segment.dayStart = DailySummary.startOfDay(for: segment.updatedAt, timeZone: timeZone)
+            dated += 1
+        }
+        if dated > 0 { save("backfill \(dated) page date(s)") }
+        return dated
     }
 
     /// Appends `count` segments starting at `startingAt`.

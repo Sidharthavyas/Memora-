@@ -40,6 +40,7 @@ struct NotebookView: View {
                 toolState: toolState,
                 typingStyle: toolState.typingStyle,
                 showsDiagnostics: settings.showsNotebookDiagnostics,
+                pendingJump: engine.pendingJump,
                 settings: settings,
                 appearance: appearance,
                 bridge: hostBridge,
@@ -82,17 +83,30 @@ struct NotebookView: View {
             .padding(.trailing, 18)
             .padding(.top, appearance.density == .phone ? 60 : 44)
 
-            // Context controls live just above the writing toolbar and use
-            // the same glass language as the approved prototype.
+            // Which page this is, and the way to the next one. Sits directly
+            // above the writing toolbar, in the same glass language.
+            VStack {
+                Spacer()
+                NotebookPageRail(
+                    context: engine.pageContext,
+                    isHidden: toolState.isChromeHidden,
+                    onPrevious: { engine.goToPreviousPage() },
+                    onNext: { engine.goToNextPage() }
+                )
+                .padding(.bottom, railBottomPadding)
+            }
+
+            // Context controls live just above the page rail and use the same
+            // glass language as the approved prototype.
             VStack {
                 Spacer()
                 if toolState.isTypingMode {
                     TypingFormatBar(toolState: toolState)
-                        .padding(.bottom, appearance.density == .phone ? 148 : 82)
+                        .padding(.bottom, contextBarBottomPadding)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 } else if toolState.tool == .shapes {
                     ShapePalette(toolState: toolState)
-                        .padding(.bottom, appearance.density == .phone ? 148 : 82)
+                        .padding(.bottom, contextBarBottomPadding)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
@@ -152,6 +166,24 @@ struct NotebookView: View {
         .onChange(of: settings.trackpadWriting) { _, value in
             toolState.trackpadWriting = value
         }
+    }
+
+    // MARK: - Bottom stack metrics
+    //
+    // Three bars can share the bottom edge: the toolbar, the page rail above
+    // it, and a context bar above that. They are separate ZStack layers rather
+    // than one VStack because the toolbar's position is transcribed from the
+    // approved design and must not move when the others appear — so each one
+    // measures up from the bottom instead.
+
+    /// Just above the writing toolbar.
+    private var railBottomPadding: CGFloat {
+        appearance.density == .phone ? 148 : 82
+    }
+
+    /// Above the page rail, which is itself above the toolbar.
+    private var contextBarBottomPadding: CGFloat {
+        railBottomPadding + (appearance.density == .regular ? 56 : 52)
     }
 
     // MARK: - Pencil hover
@@ -357,6 +389,22 @@ struct NotebookCanvasHost: UIViewControllerRepresentable {
     /// view, never re-ran `updateUIViewController`, and the overlay simply
     /// never appeared. The same trap, one property along.
     let showsDiagnostics: Bool
+
+    /// Passed as a value for exactly the reason the two above are — and this
+    /// one is what makes every jump in the app arrive at all.
+    ///
+    /// `updateUIViewController` below is where a pending jump is consumed, but
+    /// it is not `body`, so reading `engine.pendingJump` there registers no
+    /// dependency on it. Asking the engine to jump therefore invalidated
+    /// nothing, and the request sat in `pendingJump` until something else
+    /// happened to re-run this view — a tab switch, a scroll, a tool change.
+    /// Which is why jumps arriving *with* a navigation always looked fine, and
+    /// the page rail's own arrows, which change nothing else on screen, did
+    /// nothing at all.
+    ///
+    /// Reading it here, in `body`, is what ties the two together.
+    let pendingJump: NotebookJump?
+
     let settings: AppSettings
     let appearance: MemoraAppearance
     let bridge: NotebookHostBridge

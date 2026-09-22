@@ -6,14 +6,17 @@
 //
 //  "It didn't take my writing just there" is close to impossible to act on.
 //  The notebook is not one surface — it is a virtualised stack of PencilKit
-//  canvases, three live at a time, each pinned to a segment and each able to
-//  refuse ink for reasons that are completely invisible: its archived ink is
-//  still being read off disk, or no canvas has been placed there at all. The
-//  reader experiences a spot that does nothing, and there is nothing on screen
-//  to tell them why or even that a boundary exists there.
+//  canvases, three live at a time, each pinned to a page and each able to
+//  refuse ink for a reason that is invisible: its archived ink is still being
+//  read off disk, or no canvas has been placed there at all. The reader
+//  experiences a spot that does nothing, and there is nothing on screen to
+//  tell them why.
 //
-//  This draws exactly that. It sits on the controller's own view, at viewport
-//  size, and is handed canvas frames already converted into that space — not
+//  The page boundary itself is no longer one of those reasons. There is bare
+//  desk between two pages now, and it is plainly visible without any overlay —
+//  so this draws it as the expected gutter it is rather than as a hole.
+//
+//  The overlay sits on the controller's own view, at viewport size, and is handed canvas frames already converted into that space — not
 //  inside `paperContainer`, which is the whole document and thousands of
 //  points tall. A custom-drawn view that large is past what UIKit will back
 //  with a bitmap, and the first version of this drew nothing at all for
@@ -32,7 +35,7 @@ final class NotebookDiagnosticsView: UIView {
     struct CanvasState {
         let segmentIndex: Int
         let frame: CGRect
-        /// Whether the segment's archived ink has been read off disk.
+        /// Whether the page's archived ink has been read off disk.
         let isLoaded: Bool
         /// Whether this canvas will currently accept a stroke. When this is
         /// false, the region inside `frame` is exactly the "dead" area.
@@ -41,6 +44,10 @@ final class NotebookDiagnosticsView: UIView {
 
     private var states: [CanvasState] = []
     private var totalHeight: CGFloat = 0
+    /// Height of the gutter between two pages, in this view's space. A gap of
+    /// about this size between two canvases is the page boundary doing its
+    /// job, not a region that has lost its canvas.
+    private var gutterHeight: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -54,9 +61,10 @@ final class NotebookDiagnosticsView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    func update(states: [CanvasState], totalHeight: CGFloat) {
+    func update(states: [CanvasState], totalHeight: CGFloat, gutterHeight: CGFloat) {
         self.states = states
         self.totalHeight = totalHeight
+        self.gutterHeight = gutterHeight
         setNeedsDisplay()
     }
 
@@ -81,8 +89,9 @@ final class NotebookDiagnosticsView: UIView {
             context.setLineWidth(2)
             context.stroke(state.frame.insetBy(dx: 2, dy: 2))
 
-            // The segment boundary itself, which is the seam a stroke can
-            // cross without the reader ever knowing it is there.
+            // The page's top edge. Drawn because it is useful to see exactly
+            // where a canvas begins, not because it is a hazard: a stroke
+            // cannot cross it any more.
             context.setStrokeColor(amber.withAlphaComponent(0.8).cgColor)
             context.setLineWidth(2)
             context.setLineDash(phase: 0, lengths: [8, 6])
@@ -95,8 +104,8 @@ final class NotebookDiagnosticsView: UIView {
 
         // A legend, pinned to the top of the viewport.
         //
-        // One segment is taller than the screen, so a label drawn at a
-        // segment's own top edge is usually scrolled off and the reader sees
+        // One page is taller than the screen, so a label drawn at a
+        // page's own top edge is usually scrolled off and the reader sees
         // coloured borders with nothing to explain them. Pinning it means the
         // state of every live page is legible without scrolling to find it.
         let attributes: [NSAttributedString.Key: Any] = [
@@ -107,7 +116,7 @@ final class NotebookDiagnosticsView: UIView {
         var y: CGFloat = safeAreaInsets.top + 12
         for state in states {
             let label = [
-                "segment \(state.segmentIndex)",
+                "page \(state.segmentIndex)",
                 state.isLoaded ? "ink loaded" : "ink LOADING",
                 state.acceptsInput ? "accepting pen" : "NOT ACCEPTING PEN"
             ].joined(separator: "  ·  ")
@@ -137,10 +146,13 @@ final class NotebookDiagnosticsView: UIView {
             cursor = max(cursor, frame.maxY)
         }
 
+        // The gutter between two pages is uncovered on purpose — it is the
+        // page boundary, and the reader can already see it. Filling it would
+        // paint a warning colour across the one piece of machinery that is
+        // now working correctly, on every screen, for ever.
+        let tolerance = max(4, gutterHeight * 0.25)
         context.setFillColor(UIColor.systemPurple.withAlphaComponent(0.10).cgColor)
-        for gap in gaps where gap.height > 1 {
-            // Only the part near the live window is interesting; the rest of
-            // the notebook is uncovered by design and is not on screen.
+        for gap in gaps where gap.height > 1 && abs(gap.height - gutterHeight) > tolerance {
             context.fill(gap)
         }
     }
