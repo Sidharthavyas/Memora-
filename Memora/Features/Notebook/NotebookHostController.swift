@@ -183,6 +183,47 @@ final class NotebookHostController: UIViewController {
         applyAppearance()
     }
 
+    /// How a page is painted and how far it lifts off the desk.
+    ///
+    /// The shadow is in *notebook units* like everything else inside
+    /// `paperContainer`, so it scales with the page instead of growing
+    /// heavier as the reader zooms in.
+    private var pageAppearance: (
+        paper: UIColor,
+        rule: UIColor,
+        edge: UIColor,
+        shadow: (color: UIColor, radius: CGFloat, opacity: Float)
+    ) {
+        let tokens = MemoraTokens(appearance)
+        return (
+            paper: UIColor(tokens.paper),
+            rule: UIColor(tokens.rule),
+            edge: UIColor(tokens.paperEdge),
+            shadow: (
+                // Black in both appearances, like the book's own shadow.
+                // `tokens.ink` is the *pen*, and in the dark that is very
+                // nearly white — a page lit from behind rather than a page
+                // lying on something.
+                color: .black,
+                radius: 22,
+                // Paper on a desk, not a card on a table.
+                opacity: appearance.isDark ? 0.42 : 0.11
+            )
+        )
+    }
+
+    /// Applies that treatment to one page's sheet.
+    private func paint(_ paper: PaperView) {
+        let look = pageAppearance
+        paper.apply(
+            paper: look.paper,
+            rule: look.rule,
+            edge: look.edge,
+            shadow: look.shadow,
+            zoomScale: scale
+        )
+    }
+
     /// How far the sheet is inset from the window edge at this density.
     private var sheetInset: CGFloat {
         switch appearance.density {
@@ -264,12 +305,7 @@ final class NotebookHostController: UIViewController {
         for (id, paper) in livePapers {
             guard let segment = engine.segment(withID: id) else { continue }
             paper.frame = frame(forSegmentIndex: segment.index)
-            paper.apply(
-                paper: UIColor(MemoraTokens(appearance).paper),
-                rule: UIColor(MemoraTokens(appearance).rule),
-                edge: UIColor(MemoraTokens(appearance).paperEdge),
-                zoomScale: scale
-            )
+            paint(paper)
         }
 
         for (id, canvas) in liveCanvases {
@@ -386,12 +422,7 @@ final class NotebookHostController: UIViewController {
             // The sheet first, so it is behind everything that goes on it.
             let paper = dequeuePaper()
             paper.frame = frame(forSegmentIndex: segment.index)
-            paper.apply(
-                paper: UIColor(MemoraTokens(appearance).paper),
-                rule: UIColor(MemoraTokens(appearance).rule),
-                edge: UIColor(MemoraTokens(appearance).paperEdge),
-                zoomScale: scale
-            )
+            paint(paper)
             paperContainer.addSubview(paper)
             livePapers[segment.id] = paper
 
@@ -637,14 +668,7 @@ final class NotebookHostController: UIViewController {
         scrollView.layer.borderWidth = 0.5
         scrollView.layer.borderColor = UIColor(tokens.paperEdge).cgColor
         sheetShadow.layer.shadowOpacity = appearance.isDark ? 0.34 : 0.10
-        for paper in livePapers.values {
-            paper.apply(
-                paper: UIColor(tokens.paper),
-                rule: UIColor(tokens.rule),
-                edge: UIColor(tokens.paperEdge),
-                zoomScale: scale
-            )
-        }
+        for paper in livePapers.values { paint(paper) }
         let textInk = UIColor(tokens.ink)
         for (id, textView) in liveTextViews {
             let style = engine.segment(withID: id)?.typedTextStyle ?? .default

@@ -85,9 +85,26 @@ final class ManualTaskFallbackTests: XCTestCase {
     /// The offer carries the reader's words verbatim — no ellipsis, no
     /// capitalisation games — because those words become a task they can edit.
     func testTheOfferCarriesTheWritingWordForWord() {
-        let line = NotebookStore.openingLine(of: "  pick up the dry cleaning\nand call Priya  ")
-        XCTAssertEqual(line, "pick up the dry cleaning")
+        let line = NotebookStore.openingLine(of: "  Chase the landlord\nabout the boiler  ")
+        XCTAssertEqual(line, "Chase the landlord about the boiler")
         XCTAssertFalse(line.contains("…"))
+    }
+
+    /// One thought written across four ruled lines is one offer, whole.
+    ///
+    /// This is the shape that made the bug obvious: the offer read "meet
+    /// with" and threw away the person, the time and the day, so the reader's
+    /// only route to a usable reminder was to type the whole thing again.
+    func testTheOfferKeepsAThoughtThatWrappedAcrossRuledLines() {
+        let line = NotebookStore.openingLine(of: "meet with\nuwais on 5\npm , tomorrow")
+        XCTAssertEqual(line, "meet with uwais on 5 pm , tomorrow")
+    }
+
+    /// And two separate errands stay two. The offer takes the first thought,
+    /// not the whole page.
+    func testTheOfferStopsAtTheEndOfTheFirstThought() {
+        let line = NotebookStore.openingLine(of: "Call the bank\nPay the rent")
+        XCTAssertEqual(line, "Call the bank")
     }
 
     /// 2. Text something *was* found in. Two offers for one sentence is nagging.

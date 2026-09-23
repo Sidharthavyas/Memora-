@@ -770,6 +770,70 @@ final class NoteItemExtractorTests: XCTestCase {
         XCTAssertFalse(result.tasks.isEmpty)
     }
 
+
+    // MARK: - A thought that ran out of paper
+    //
+    // Handwriting wraps, and it wraps hardest on the lines readers most want
+    // picked up — an appointment, whose time is the last thing written and so
+    // the thing that falls off the end of the ruled line.
+
+    /// The reported failure, in the reader's own hand: "meet with / uwais on
+    /// 5 / pm, tomorrow" written across three ruled lines. Every piece was on
+    /// the page and legible; the seams alone lost the appointment.
+    func testATimeTornAcrossARuledLineIsStillATime() throws {
+        let result = NoteItemExtractor.extract(from: "meet with\nuwais on 5\npm , tomorrow")
+
+        XCTAssertEqual(result.events.count, 1)
+        let event = try XCTUnwrap(result.events.first)
+        XCTAssertFalse(event.isAllDay)
+        XCTAssertEqual(calendar.component(.hour, from: event.startDate), 17)
+        // Tomorrow, not today — which is the half the reader had to fix by
+        // hand every time.
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: Date.now)!
+        XCTAssertTrue(calendar.isDate(event.startDate, inSameDayAs: tomorrow))
+    }
+
+    /// The same writing, with the misspelling a hand actually produces.
+    func testAMisspeltTomorrowAcrossASeamStillLandsTomorrow() throws {
+        let result = NoteItemExtractor.extract(from: "meet with\nuwais on 5\npm , tommorrow")
+
+        XCTAssertEqual(result.events.count, 1)
+        let event = try XCTUnwrap(result.events.first)
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: Date.now)!
+        XCTAssertTrue(calendar.isDate(event.startDate, inSameDayAs: tomorrow))
+        XCTAssertEqual(calendar.component(.hour, from: event.startDate), 17)
+    }
+
+    /// A date word torn in half at the end of a ruled line. `repairDateWords`
+    /// has always glued these back together, but only ever within one line —
+    /// so the seam was the one tear it could not reach.
+    func testADateWordTornAtTheSeamIsRejoined() {
+        XCTAssertEqual(
+            NoteItemExtractor.logicalLines(in: "call the vet\ntomorr\now"),
+            ["call the vet tomorr ow"]
+        )
+    }
+
+    /// "pm" opening a line only continues one when the line before ended in a
+    /// number. Otherwise it is a word like any other and starts its own item.
+    func testAClockEnderOnlyJoinsANumber() {
+        XCTAssertEqual(
+            NoteItemExtractor.logicalLines(in: "standup 9\nam daily"),
+            ["standup 9 am daily"]
+        )
+        XCTAssertEqual(
+            NoteItemExtractor.logicalLines(in: "Book the room\nPM sync notes"),
+            ["Book the room", "PM sync notes"]
+        )
+    }
+
+    /// The guard that matters most: joining is only ever allowed to rescue a
+    /// torn thought, never to weld two errands into one.
+    func testTwoSeparateErrandsAreStillTwo() {
+        let result = NoteItemExtractor.extract(from: "Call the bank\nPay the rent")
+        XCTAssertEqual(result.tasks.count, 2)
+    }
+
 }
 
 // MARK: - When both passes read the same writing

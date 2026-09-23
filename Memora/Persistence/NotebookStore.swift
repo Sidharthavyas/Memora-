@@ -1808,17 +1808,30 @@ actor NotebookStore {
         save("offer manual action")
     }
 
-    /// The first written line, verbatim.
+    /// The first thing the reader wrote, verbatim — however many ruled lines
+    /// their hand took to write it.
+    ///
+    /// The first *ruled* line is almost never the answer. Handwriting wraps,
+    /// and it wraps most on exactly the notes this offer exists for: "meet
+    /// with / uwais on 5 / pm, tomorrow" reaches here as four lines, and
+    /// taking the first of them offered the reader a task called "meet with"
+    /// and quietly dropped who, when and what time. The reader then has to
+    /// retype the thing they had already written by hand, which is the one
+    /// outcome this whole feature exists to prevent.
+    ///
+    /// So it is the first line in `NoteItemExtractor`'s sense — one thought,
+    /// however it fell on the paper. Using the extractor's own grouping is
+    /// also what keeps the offer honest: this is the door that opens when
+    /// extraction declines, and it should hand back the same words extraction
+    /// was looking at when it did.
     ///
     /// Deliberately not `clipTitle`, which is for display and ends in an
     /// ellipsis. This string is the reader's own words on their way to being
     /// a task they can edit, and an ellipsis pasted into a Reminders title is
     /// Memora putting words in their mouth.
     static func openingLine(of text: String) -> String {
-        let line = text
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .first
-            .map(String.init)?
+        let line = NoteItemExtractor.logicalLines(in: text)
+            .first?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             ?? ""
         return String(line.prefix(180))

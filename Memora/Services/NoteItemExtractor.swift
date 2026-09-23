@@ -187,7 +187,7 @@ struct NoteItemExtractor {
         var anchor = inherited
         var anchorIsLocal = false
 
-        for rawLine in logicalLines(in: trimmed) {
+        for rawLine in logicalLines(in: trimmed, dictionary: dictionary) {
             if result.tasks.count >= maxItemsPerKind && result.events.count >= maxItemsPerKind {
                 break
             }
@@ -324,6 +324,15 @@ struct NoteItemExtractor {
     /// A bullet, dash or checkbox always starts a new item, whatever the
     /// words around it say, and a line that ended in a full stop is finished.
     static func logicalLines(in text: String) -> [String] {
+        logicalLines(in: text, dictionary: WordChecker())
+    }
+
+    /// The same grouping, given a dictionary to share.
+    ///
+    /// One of the seams below has to ask whether two fragments are halves of
+    /// one word, and that question needs the lexicon. See `repairDateWords`
+    /// for why the checker is passed down rather than built per line.
+    static func logicalLines(in text: String, dictionary: WordChecker) -> [String] {
         let raw = text
             .split(whereSeparator: \.isNewline)
             .map { String($0).trimmingCharacters(in: .whitespaces) }
@@ -332,13 +341,58 @@ struct NoteItemExtractor {
 
         var joined: [String] = []
         for line in raw {
-            guard let previous = joined.last, continues(previous, with: line) else {
+            guard let previous = joined.last,
+                  continues(previous, with: line, dictionary: dictionary) else {
                 joined.append(line)
                 continue
             }
             joined[joined.count - 1] = previous + " " + line
         }
-        return joined
+
+        return attachingBareSchedules(joined, dictionary: dictionary)
+    }
+
+    /// Second pass: gives a line that turned out to be nothing but a date to
+    /// the writing above it.
+    ///
+    /// `continues` already refuses to leave a bare date standing on its own,
+    /// but it has to decide at the seam, on the words exactly as recognition
+    /// produced them — and a misspelt date word is not yet a date word. "call
+    /// the vet" over "tomorr" / "ow" is the shape: only once the two halves
+    /// have been joined by the first pass is there a "tomorrow" there to
+    /// recognise, and by then the decision about the line above has been made.
+    ///
+    /// So the question is asked again, on the repaired text, once the tears
+    /// are closed. The repair is used for the *decision* only — the reader's
+    /// own words are what gets joined, and the real repair happens later on
+    /// the whole line, where it can see everything around it.
+    private static func attachingBareSchedules(
+        _ lines: [String],
+        dictionary: WordChecker
+    ) -> [String] {
+        guard lines.count > 1 else { return lines }
+
+        var result: [String] = []
+        for line in lines {
+            guard let previous = result.last else {
+                result.append(line)
+                continue
+            }
+            // The same structural guards the first pass answers to. A bullet
+            // is a new item and a finished sentence is finished, however the
+            // line below it reads.
+            guard !stripListMarkers(line).hadMarker,
+                  let last = previous.last, !".?!:".contains(last),
+                  previous.count + line.count + 1 <= maxLineLength,
+                  !namesOnlyASchedule(previous),
+                  namesOnlyASchedule(repairDateWords(in: line, dictionary: dictionary))
+            else {
+                result.append(line)
+                continue
+            }
+            result[result.count - 1] = previous + " " + line
+        }
+        return result
     }
 
     /// Words that cannot open a thought, only carry one on.
@@ -352,7 +406,22 @@ struct NoteItemExtractor {
         "about", "along", "across", "towards", "toward", "between", "among"
     ]
 
-    private static func continues(_ previous: String, with line: String) -> Bool {
+    /// Words that finish a clock time and cannot begin anything.
+    ///
+    /// "5" at the end of one ruled line and "pm" at the start of the next is
+    /// one time of day, and it is where a reader's hand runs out of paper
+    /// most often — a time is the last thing on the line because it is the
+    /// last thing they wrote. Split, the detector sees a bare "5" and no
+    /// time at all, and the whole appointment is lost with it.
+    private static let clockEnders: Set<String> = [
+        "am", "pm", "a", "p", "oclock", "clock", "hrs", "hr", "noon", "midnight"
+    ]
+
+    private static func continues(
+        _ previous: String,
+        with line: String,
+        dictionary: WordChecker
+    ) -> Bool {
         // A list marker is the reader saying "new item" in their own hand.
         guard !stripListMarkers(line).hadMarker else { return false }
         // A sentence that ended, ended — and a line ending in a colon is a
@@ -369,12 +438,48 @@ struct NoteItemExtractor {
         if namesOnlyASchedule(previous) || namesOnlyASchedule(line) { return true }
 
         let opener = firstWord(of: line)
-        if continuationWords.contains(opener) { return true }
-
         let closer = lastWord(of: previous)
+
+        // "…uwais on 5" / "pm, tomorrow". Guarded on the previous line ending
+        // in a digit rather than on the opener alone, because that is what
+        // makes it a torn clock time and not a sentence that happens to start
+        // with one of these words.
+        if clockEnders.contains(opener), closer.contains(where: \.isNumber) { return true }
+
+        // A word recognition tore in half at the end of a ruled line —
+        // "tomorr" / "ow". `repairDateWords` already glues these back
+        // together, but only ever within one line, so a tear that happened at
+        // the seam was the one place it could not reach: the two halves were
+        // never adjacent for it to see. Joining the lines is what puts them
+        // next to each other.
+        if joinsATornDateWord(closer, opener, dictionary: dictionary) { return true }
+
+        if continuationWords.contains(opener) { return true }
         if continuationWords.contains(closer) { return true }
         // "…send the deck to Priya," — a trailing comma or dash is a wrap.
         return ",-–—/".contains(previous.last!)
+    }
+
+    /// Whether the last word of one line and the first word of the next are
+    /// two halves of a single date word.
+    ///
+    /// Every guard `canJoin` makes applies here for the same reasons — a
+    /// fragment with a digit is a date's day, two real English words are two
+    /// real words — and the joined form still has to land within one edit of
+    /// a date word long enough to have been torn at all. That is a narrow
+    /// enough question to answer at a line seam, where a wrong answer welds
+    /// two separate items into one.
+    private static func joinsATornDateWord(
+        _ closer: String,
+        _ opener: String,
+        dictionary: WordChecker
+    ) -> Bool {
+        guard !closer.isEmpty, !opener.isEmpty else { return false }
+        guard canJoin(closer, opener, dictionary: dictionary) else { return false }
+        guard let repaired = closestDateWord(to: closer + opener, allowingDistance: 1) else {
+            return false
+        }
+        return repaired.count >= minimumJoinedDateWord
     }
 
     /// Words that sit around a written date without naming anything.
