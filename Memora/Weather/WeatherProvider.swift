@@ -41,6 +41,10 @@ struct WeatherSnapshot: Equatable, Sendable {
     /// Nearest town or city, when reverse geocoding produced one.
     var placeName: String?
 
+    /// True when the reading came from Apple's WeatherKit, whose terms
+    /// require the Apple Weather mark and legal link beside it.
+    var isAppleWeather: Bool = false
+
     /// The temperature in the reader's own units, rounded to a whole degree.
     ///
     /// `.measurement` formatting follows the locale's temperature preference,

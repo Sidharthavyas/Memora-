@@ -162,13 +162,21 @@ extension AppConfig {
         apiBaseURL.appendingPathComponent("api/v1/health")
     }
 
-    /// Where Home's weather reading comes from: always the real WeatherKit
-    /// reading, or nothing. Development builds used to substitute a sample
-    /// "21°, Partly cloudy" when WeatherKit failed, which read as a real
-    /// temperature. Simulator/Debug builds (com.memora.notebook.dev) have no
-    /// WeatherKit capability, so they show no weather; the TestFlight/App
-    /// Store build (com.memora.notebook) shows the live reading.
+    /// Where Home's weather reading comes from. Every source is real — there
+    /// is no sample reading in any build.
+    ///
+    /// Release builds use WeatherKit alone. Development and staging try
+    /// WeatherKit first and fall back to Open-Meteo, because Debug builds
+    /// (com.memora.notebook.dev) have no WeatherKit capability and the
+    /// Simulator would otherwise never show a temperature.
+    @MainActor
     var weatherProvider: WeatherProvider {
-        WeatherKitProvider()
+        let locator = CurrentLocationProvider()
+        let weatherKit = WeatherKitProvider(locator: locator)
+        guard showsDebugTools else { return weatherKit }
+        return DevelopmentWeatherProvider(
+            primary: weatherKit,
+            fallback: OpenMeteoProvider(locator: locator)
+        )
     }
 }

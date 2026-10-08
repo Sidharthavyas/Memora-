@@ -56,7 +56,10 @@ final class WeatherStore {
             if let result {
                 self.snapshot = result
                 self.lastRefresh = .now
-                if self.attribution == nil {
+                // Apple's mark belongs only beside Apple's data.
+                if !result.isAppleWeather {
+                    self.attribution = nil
+                } else if self.attribution == nil {
                     self.attribution = await provider.attribution()
                 }
             }

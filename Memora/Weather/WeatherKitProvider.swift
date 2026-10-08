@@ -56,7 +56,8 @@ struct WeatherKitProvider: WeatherProvider {
                 temperature: current.temperature.converted(to: .celsius),
                 symbolName: current.symbolName,
                 condition: current.condition.description,
-                placeName: placemark.name
+                placeName: placemark.name,
+                isAppleWeather: true
             )
         } catch {
             // The overwhelmingly likely causes are a missing entitlement, no
