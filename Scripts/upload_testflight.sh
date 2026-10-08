@@ -240,8 +240,12 @@ echo "Profile $PROFILE_UUID covers every entitlement the build needs."
 # 3. Archive
 # ---------------------------------------------------------------------------
 
-BUILD=$(sed -n 's/^CURRENT_PROJECT_VERSION *= *//p' Config/Base.xcconfig)
-VERSION=$(sed -n 's/^MARKETING_VERSION *= *//p' Config/Base.xcconfig)
+# The values the build will actually use, not what one config file says: a
+# target-level setting in the project file once overrode Base.xcconfig and
+# uploaded build 1 while this script announced build 2.
+SETTINGS=$(xcodebuild -showBuildSettings -scheme "$SCHEME" -configuration Release 2>/dev/null)
+BUILD=$(printf '%s\n' "$SETTINGS" | sed -n 's/^ *CURRENT_PROJECT_VERSION = //p' | head -1)
+VERSION=$(printf '%s\n' "$SETTINGS" | sed -n 's/^ *MARKETING_VERSION = //p' | head -1)
 step "Archiving Memora $VERSION ($BUILD)"
 
 ARCHIVE=$WORK/Memora.xcarchive
