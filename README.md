@@ -364,18 +364,23 @@ MemoraCloudSyncAvailable = NO
 ICLOUD_CONTAINER_IDENTIFIER = iCloud.com.memora.notebook
 ```
 
-With `NO`, the store never opens with CloudKit and Settings shows iCloud Sync
-as a fixed "On this device". The container, the entitlement and the
-CloudKit-compatible model (every attribute defaulted, every relationship
-optional, no unique constraints) all stay in place, so turning sync on is:
+With `NO`, the store never opens with CloudKit, the app is signed with
+`Config/Memora.entitlements` (WeatherKit only), and Settings shows iCloud Sync
+as a fixed "On this device". The sync code and the CloudKit-compatible model
+(every attribute defaulted, every relationship optional, no unique
+constraints) stay in place. Turning sync on:
 
-1. In the CloudKit Console (icloud.developer.apple.com), open the container,
-   run a development build with sync on so SwiftData creates the schema, then
-   **Deploy Schema Changes to Production**. A TestFlight/App Store build talks
-   to the Production environment and cannot sync without this step.
-2. Set `MemoraCloudSyncAvailable = YES`, bump the build number, archive and
-   upload.
-3. Test two devices on the same Apple Account before release.
+1. In Certificates, Identifiers & Profiles, create the iCloud container
+   `iCloud.com.memora.notebook`, enable **iCloud** (CloudKit) on the
+   `com.memora.notebook` App ID and assign the container to it.
+2. Set `MemoraCloudSyncAvailable = YES`. The build then signs with
+   `Config/MemoraCloud.entitlements` (iCloud + WeatherKit). Run a development
+   build once so SwiftData creates the schema.
+3. In the CloudKit Console (icloud.developer.apple.com), **Deploy Schema
+   Changes to Production**. A TestFlight/App Store build talks to the
+   Production environment and cannot sync without this step.
+4. Bump the build number, archive, upload, and test two devices on the same
+   Apple Account before release.
 
 Once available, the in-app toggle is backed by a real SwiftData CloudKit
 configuration and changes take effect after restarting Memora.
@@ -392,7 +397,7 @@ device's approximate location (asked for only when Home first needs it).
 
 - The App ID needs the **WeatherKit** capability (Certificates, Identifiers &
   Profiles → Identifiers → the App ID → Capabilities *and* App Services), and
-  `Config/Memora.entitlements` carries `com.apple.developer.weatherkit`.
+  both entitlements files carry `com.apple.developer.weatherkit`.
   New WeatherKit registrations can take up to about 30 minutes to start
   answering.
 - WeatherKit's terms require the Apple Weather mark and a legal link wherever

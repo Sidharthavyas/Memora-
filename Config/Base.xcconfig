@@ -59,21 +59,27 @@ INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = Memora shows the weather bes
 // exception a device needs to reach a Mac over the LAN.
 INFOPLIST_FILE = Config/Info.plist
 
-// SwiftData managed CloudKit sync. The actual CloudKit container must be
-// created/assigned to the signing team in Xcode before device/App Store use.
-// The same entitlements file carries WeatherKit, which the App ID must also
-// have enabled.
-CODE_SIGN_ENTITLEMENTS = Config/Memora.entitlements
+// Entitlements follow the iCloud switch below. Without sync the app carries
+// WeatherKit only, so it can be signed before the CloudKit container exists;
+// with sync it also carries iCloud/CloudKit for ICLOUD_CONTAINER_IDENTIFIER.
+// Both need the matching capability on the App ID (Certificates, Identifiers
+// & Profiles -> Identifiers -> com.memora.notebook).
+MEMORA_ENTITLEMENTS_NO = Config/Memora.entitlements
+MEMORA_ENTITLEMENTS_YES = Config/MemoraCloud.entitlements
+CODE_SIGN_ENTITLEMENTS = $(MEMORA_ENTITLEMENTS_$(MemoraCloudSyncAvailable))
 ICLOUD_CONTAINER_IDENTIFIER = iCloud.com.memora.notebook
 
 // Whether this build offers iCloud sync at all.
 //
-// NO ships the notebook local-only: the store never opens with CloudKit, and
-// Settings shows the iCloud row as a fixed "On this device" instead of a
-// toggle. Everything behind it — the container, the entitlement, the
-// CloudKit-compatible model — stays in place, so turning sync on is this one
-// line set to YES and a new build. Before doing that, deploy the CloudKit
-// schema to Production in the CloudKit Console (see README).
+// NO ships the notebook local-only: the store never opens with CloudKit, the
+// app is signed without the iCloud entitlement, and Settings shows the iCloud
+// row as a fixed "On this device" instead of a toggle. The CloudKit-compatible
+// model and the sync code stay in place. Turning sync on:
+//   1. create the container iCloud.com.memora.notebook and enable iCloud on
+//      the App ID, assigning that container;
+//   2. set this to YES and run a development build once so the schema exists;
+//   3. deploy the schema to Production in the CloudKit Console (see README).
 MemoraCloudSyncAvailable = NO
+
 INFOPLIST_KEY_UIBackgroundModes = fetch
 INFOPLIST_KEY_BGTaskSchedulerPermittedIdentifiers = $(PRODUCT_BUNDLE_IDENTIFIER).daily-summary
