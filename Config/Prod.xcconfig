@@ -1,15 +1,14 @@
 // Prod.xcconfig
 // Production release configuration.
 //
-// IMPORTANT: replace the reserved .example endpoint with the HTTPS origin of
-// your deployed Memora backend before archiving for TestFlight/App Store.
-// Scripts/release_preflight.sh intentionally fails while this placeholder is
-// present so recognised handwriting cannot be sent to an assumed host.
+// The deployed Cloudflare Worker. Scripts/release_preflight.sh fails if this
+// is ever set back to a reserved .example placeholder, so recognised
+// handwriting cannot be sent to an assumed host.
 
 #include "Base.xcconfig"
 
 MemoraEnvironment = production
-MemoraAPIBaseURL = https:/$()/api.memora.example
+MemoraAPIBaseURL = https:/$()/memora-api.memora-worker.workers.dev
 
 // MemoraEnvironment / MemoraAPIBaseURL reach the app through Config/Info.plist,
 // which substitutes these two build settings. There is deliberately no

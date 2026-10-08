@@ -63,6 +63,31 @@ struct WeatherSnapshot: Equatable, Sendable {
     }
 }
 
+// MARK: - Attribution
+
+/// What WeatherKit's terms require beside Apple's weather data: the Apple
+/// Weather mark and a link to the legal attribution page.
+///
+/// App Review rejects a WeatherKit app that shows a temperature without both,
+/// so this is not decoration. The mark URLs come from WeatherKit itself; the
+/// fallback is the documented legal page, used when that lookup has not
+/// answered yet, so the link can never be missing.
+struct WeatherAttributionInfo: Equatable, Sendable {
+
+    /// The Apple Weather combined mark, for light and dark backgrounds.
+    var markLightURL: URL?
+    var markDarkURL: URL?
+
+    /// "Other data sources" — Apple's legal attribution page.
+    var legalPageURL: URL
+
+    static let fallback = WeatherAttributionInfo(
+        markLightURL: nil,
+        markDarkURL: nil,
+        legalPageURL: URL(string: "https://weatherkit.apple.com/legal-attribution.html")!
+    )
+}
+
 // MARK: - The seam
 
 /// Anything that can produce one current reading.
@@ -75,6 +100,14 @@ protocol WeatherProvider: Sendable {
     /// reason at all. Implementations must not throw: an unavailable reading
     /// is an ordinary, expected outcome here, not an error to be handled.
     func currentWeather() async -> WeatherSnapshot?
+
+    /// The attribution that must accompany this provider's readings, or `nil`
+    /// when its data needs none (sample data is not Apple's).
+    func attribution() async -> WeatherAttributionInfo?
+}
+
+extension WeatherProvider {
+    func attribution() async -> WeatherAttributionInfo? { nil }
 }
 
 // MARK: - Sample
@@ -118,6 +151,10 @@ struct DevelopmentWeatherProvider: WeatherProvider {
     func currentWeather() async -> WeatherSnapshot? {
         if let real = await live.currentWeather() { return real }
         return await fallback.currentWeather()
+    }
+
+    func attribution() async -> WeatherAttributionInfo? {
+        await live.attribution()
     }
 }
 

@@ -125,6 +125,19 @@ struct AppConfig: Sendable {
     enum Keys {
         static let baseURLOverride = "memora.debug.apiBaseURL"
     }
+
+    /// Whether this build offers iCloud sync at all — `MemoraCloudSyncAvailable`
+    /// in Config/Base.xcconfig. Off, the reader's own iCloud preference is
+    /// never consulted and the notebook stays on the device.
+    ///
+    /// Anything but an explicit YES reads as off, so a missing or unresolved
+    /// key can never switch sync on by accident.
+    nonisolated static var isCloudSyncAvailable: Bool {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: "MemoraCloudSyncAvailable") as? String else {
+            return false
+        }
+        return ["yes", "true", "1"].contains(value.lowercased())
+    }
 }
 
 extension AppConfig {

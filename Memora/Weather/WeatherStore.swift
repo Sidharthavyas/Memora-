@@ -20,6 +20,10 @@ final class WeatherStore {
     /// The current reading, or nil when there is nothing to show.
     private(set) var snapshot: WeatherSnapshot?
 
+    /// The Apple Weather mark and legal link that must accompany a live
+    /// reading. Looked up once, after the first reading arrives.
+    private(set) var attribution: WeatherAttributionInfo?
+
     private let provider: WeatherProvider
 
     /// A reading is reused for this long. Home is visited often; the weather
@@ -52,6 +56,9 @@ final class WeatherStore {
             if let result {
                 self.snapshot = result
                 self.lastRefresh = .now
+                if self.attribution == nil {
+                    self.attribution = await provider.attribution()
+                }
             }
         }
         inFlight = task

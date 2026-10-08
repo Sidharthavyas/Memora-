@@ -145,7 +145,7 @@ struct HomeView: View {
                     .fill(tokens.ink4)
                     .frame(width: 1, height: 10)
 
-                WeatherStamp(snapshot: snapshot)
+                WeatherStamp(snapshot: snapshot, attribution: weather.attribution)
                     .transition(.opacity)
             }
         }
@@ -629,16 +629,35 @@ extension VerticalAlignment {
 
 // MARK: - Weather stamp
 //
-// One temperature beside the date. Not a forecast, not a card, not tappable —
-// there is nowhere for it to go and nothing more for it to say.
+// One temperature beside the date. Not a forecast and not a card. It is
+// tappable for one reason only: a live WeatherKit reading has to be able to
+// show the Apple Weather mark and its legal link, and the place a reader looks
+// for where a number came from is the number itself.
 
 struct WeatherStamp: View {
 
     let snapshot: WeatherSnapshot
+    let attribution: WeatherAttributionInfo?
 
     @Environment(\.tokens) private var tokens
+    @State private var showsAttribution = false
 
     var body: some View {
+        if let attribution {
+            Button { showsAttribution = true } label: { reading }
+                .buttonStyle(.plain)
+                .accessibilityHint("Shows where the weather comes from")
+                .popover(isPresented: $showsAttribution) {
+                    WeatherAttributionView(attribution: attribution)
+                        .padding(18)
+                        .presentationCompactAdaptation(.popover)
+                }
+        } else {
+            reading
+        }
+    }
+
+    private var reading: some View {
         HStack(spacing: 5) {
             Image(systemName: snapshot.symbolName)
                 // Multicolour keeps a sun yellow and a cloud grey without the
@@ -652,9 +671,51 @@ struct WeatherStamp: View {
                 .tracking(0.4)
                 .foregroundStyle(tokens.ink3)
         }
+        .contentShape(Rectangle())
         // The glyph and the number are one fact, so VoiceOver reads one phrase.
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(snapshot.accessibilityDescription)
+    }
+}
+
+// MARK: - Weather attribution
+//
+// The Apple Weather mark and the "Other data sources" link, as WeatherKit's
+// terms require. Shown from the weather stamp and on the Privacy page.
+
+struct WeatherAttributionView: View {
+
+    let attribution: WeatherAttributionInfo
+
+    @Environment(\.tokens) private var tokens
+    @Environment(\.memoraAppearance) private var appearance
+
+    private var markURL: URL? {
+        appearance.isDark ? attribution.markDarkURL : attribution.markLightURL
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            AsyncImage(url: markURL) { phase in
+                if let image = phase.image {
+                    image.resizable().scaledToFit()
+                } else {
+                    // The mark itself is only an image URL; until it loads, or
+                    // if it cannot, the words stand in for it.
+                    Text("\u{F8FF} Weather")
+                        .font(MemoraFont.callout)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(tokens.ink)
+                }
+            }
+            .frame(height: 16, alignment: .leading)
+            .accessibilityLabel("Apple Weather")
+
+            Link("Other data sources", destination: attribution.legalPageURL)
+                .font(MemoraFont.foot)
+                .foregroundStyle(tokens.ink2)
+                .underline()
+        }
     }
 }
 

@@ -12,6 +12,7 @@
 //  Until both exist, `WeatherService` fails at runtime. That is handled here
 //  the same way every other unavailability is — by returning nil — so an
 //  unprovisioned build is not a broken build, just one without weather.
+//  Both live on the Memora App ID and in Config/Memora.entitlements.
 //
 //  Location policy
 //  ---------------
@@ -54,6 +55,17 @@ struct WeatherKitProvider: WeatherProvider {
             Log.info(Log.lifecycle, "weather unavailable: \(error.localizedDescription)")
             return nil
         }
+    }
+
+    func attribution() async -> WeatherAttributionInfo? {
+        guard let attribution = try? await WeatherService.shared.attribution else {
+            return .fallback
+        }
+        return WeatherAttributionInfo(
+            markLightURL: attribution.combinedMarkLightURL,
+            markDarkURL: attribution.combinedMarkDarkURL,
+            legalPageURL: attribution.legalPageURL
+        )
     }
 }
 

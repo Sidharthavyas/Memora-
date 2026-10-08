@@ -2,41 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <!--
-      Only the keys Xcode cannot generate.
-
-      `GENERATE_INFOPLIST_FILE` stays on and merges every INFOPLIST_KEY_* build
-      setting from the xcconfigs on top of this file, so the permission strings
-      and orientation lists still live there. What Xcode will *not* do is carry
-      across a key it does not itself define: an `INFOPLIST_KEY_MemoraAPIBaseURL`
-      is dropped without a warning, which left the app falling back to its
-      compiled-in `127.0.0.1` default — the device's own loopback — on every
-      real iPhone and iPad.
-    -->
-
-    <!-- Substituted from the per-configuration xcconfig at build time. -->
-    <key>MemoraEnvironment</key>
-    <string>$(MemoraEnvironment)</string>
-    <key>MemoraAPIBaseURL</key>
-    <string>$(MemoraAPIBaseURL)</string>
-
-    <!--
-      App Transport Security.
-
-      A development build talks to Wrangler on the operator's Mac over plain
-      HTTP at an RFC 1918 address. ATS exempts loopback on its own, which is
-      why the Simulator never needed this, but a physical device reaching the
-      Mac across the LAN does.
-
-      `NSAllowsLocalNetworking` is the narrow declaration for exactly that: it
-      permits cleartext to local-network and .local hosts and changes nothing
-      about connections to the public internet, which staging and production
-      make over HTTPS regardless.
-    -->
-    <key>NSAppTransportSecurity</key>
-    <dict>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
-    </dict>
+	<key>MemoraAPIBaseURL</key>
+	<string>$(MemoraAPIBaseURL)</string>
+	<key>MemoraCloudSyncAvailable</key>
+	<string>$(MemoraCloudSyncAvailable)</string>
+	<key>MemoraEnvironment</key>
+	<string>$(MemoraEnvironment)</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

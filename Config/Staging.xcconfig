@@ -1,10 +1,10 @@
 // Staging.xcconfig
-// Replace the reserved .example endpoint with the HTTPS staging backend.
+// Staging shares the deployed Worker until a separate staging Worker exists.
 
 #include "Base.xcconfig"
 
 MemoraEnvironment = staging
-MemoraAPIBaseURL = https:/$()/staging.api.memora.example
+MemoraAPIBaseURL = https:/$()/memora-api.memora-worker.workers.dev
 
 // MemoraEnvironment / MemoraAPIBaseURL reach the app through Config/Info.plist,
 // which substitutes these two build settings. There is deliberately no

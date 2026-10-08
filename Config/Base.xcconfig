@@ -2,6 +2,11 @@
 // Settings shared by every configuration.
 
 PRODUCT_NAME = Memora
+
+// Uwais Lukman Patel's Apple Developer Program team. Signing, WeatherKit and
+// the iCloud container all belong to it.
+DEVELOPMENT_TEAM = 53994K4L4U
+CODE_SIGN_STYLE = Automatic
 PRODUCT_BUNDLE_IDENTIFIER = com.memora.notebook
 CURRENT_PROJECT_VERSION = 1
 MARKETING_VERSION = 1.0
@@ -56,7 +61,19 @@ INFOPLIST_FILE = Config/Info.plist
 
 // SwiftData managed CloudKit sync. The actual CloudKit container must be
 // created/assigned to the signing team in Xcode before device/App Store use.
+// The same entitlements file carries WeatherKit, which the App ID must also
+// have enabled.
 CODE_SIGN_ENTITLEMENTS = Config/Memora.entitlements
 ICLOUD_CONTAINER_IDENTIFIER = iCloud.com.memora.notebook
+
+// Whether this build offers iCloud sync at all.
+//
+// NO ships the notebook local-only: the store never opens with CloudKit, and
+// Settings shows the iCloud row as a fixed "On this device" instead of a
+// toggle. Everything behind it — the container, the entitlement, the
+// CloudKit-compatible model — stays in place, so turning sync on is this one
+// line set to YES and a new build. Before doing that, deploy the CloudKit
+// schema to Production in the CloudKit Console (see README).
+MemoraCloudSyncAvailable = NO
 INFOPLIST_KEY_UIBackgroundModes = fetch
 INFOPLIST_KEY_BGTaskSchedulerPermittedIdentifiers = $(PRODUCT_BUNDLE_IDENTIFIER).daily-summary

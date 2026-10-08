@@ -185,8 +185,13 @@ final class AppSettings {
     }
 
     /// Used before an `AppSettings` instance exists, while the SwiftData
-    /// container is being configured.
-    nonisolated static func cloudSyncPreference(defaults: UserDefaults = .standard) -> Bool {
+    /// container is being configured. A build without iCloud sync answers
+    /// no whatever the stored preference says.
+    nonisolated static func cloudSyncPreference(
+        defaults: UserDefaults = .standard,
+        buildAllowsSync: Bool = AppConfig.isCloudSyncAvailable
+    ) -> Bool {
+        guard buildAllowsSync else { return false }
         defaults.register(defaults: [StorageKey.iCloudSync: true])
         return defaults.bool(forKey: StorageKey.iCloudSync)
     }

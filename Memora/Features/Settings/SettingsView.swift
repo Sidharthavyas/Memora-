@@ -295,20 +295,29 @@ struct SettingsView: View {
         Group {
             GroupTitle("Notebook")
             SettingsGroup {
-                SettingsRow(
-                    icon: .cloud,
-                    label: "iCloud Sync",
-                    detail: cloudStatusDetail
-                ) {
-                    MemoraToggle(isOn: Binding(
-                        get: { settings.iCloudSync },
-                        set: { value in
-                            settings.iCloudSync = value
-                            toast.show("iCloud Sync will update after Memora restarts")
-                        }
-                    ))
+                if AppConfig.isCloudSyncAvailable {
+                    SettingsRow(
+                        icon: .cloud,
+                        label: "iCloud Sync",
+                        detail: cloudStatusDetail
+                    ) {
+                        MemoraToggle(isOn: Binding(
+                            get: { settings.iCloudSync },
+                            set: { value in
+                                settings.iCloudSync = value
+                                toast.show("iCloud Sync will update after Memora restarts")
+                            }
+                        ))
+                    }
+                    .disabled(PersistenceController.didFallBackToMemory)
+                } else {
+                    // This build keeps the notebook on the device; there is
+                    // nothing to switch, so the row states it rather than
+                    // offering a toggle that would do nothing.
+                    SettingsRow(icon: .cloud, label: "iCloud Sync", detail: "On this device") {
+                        EmptyView()
+                    }
                 }
-                .disabled(PersistenceController.didFallBackToMemory)
 
                 Button { navigator.push(.export) } label: {
                     SettingsRow(icon: .share, label: "Export", detail: "PDF · Text · Images") {
@@ -360,6 +369,7 @@ struct SettingsView: View {
 struct PrivacyView: View {
     @Environment(\.tokens) private var tokens
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.weatherStore) private var weather
 
     var body: some View {
         MemoraPage {
@@ -376,6 +386,12 @@ struct PrivacyView: View {
                         .measure(56)
                 }
                 .padding(.bottom, 26)
+            }
+
+            // WeatherKit's attribution, wherever the reader might look for it.
+            if weather.snapshot != nil, let attribution = weather.attribution {
+                WeatherAttributionView(attribution: attribution)
+                    .padding(.bottom, 26)
             }
         }
     }
