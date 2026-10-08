@@ -33,7 +33,11 @@ cd "$ROOT"
 TEAM_ID=53994K4L4U
 BUNDLE_ID=com.memora.notebook
 SCHEME=Memora
-PROFILE_NAME="Memora App Store (upload script)"
+# Each run's profile gets its own name. Xcode tidies its profiles folder in
+# the background and, given two profiles with the same name, keeps the older
+# one — which silently deleted the fresh profile before the archive could use it.
+PROFILE_PREFIX="Memora App Store (upload script)"
+PROFILE_NAME="$PROFILE_PREFIX $(date +%Y%m%d-%H%M%S)"
 
 ASC_KEY_ID=${ASC_KEY_ID:-5CX537694B}
 ASC_ISSUER_ID=${ASC_ISSUER_ID:-4df549c9-bd56-407d-9fe1-1a66c0c5c8b1}
@@ -113,7 +117,7 @@ def certificate_id(cer_path):
     sys.exit("The local distribution certificate is not registered with the team "
              "(it may have been revoked). Delete ~/.appstoreconnect/signing and run again.")
 
-def create_profile(bundle, name, cert_id, out_path):
+def create_profile(bundle, name, cert_id, out_path, prefix):
     d = call("GET", f"/v1/bundleIds?filter[identifier]={bundle}")
     match = [b for b in d["data"] if b["attributes"]["identifier"] == bundle]
     if not match:
@@ -121,9 +125,10 @@ def create_profile(bundle, name, cert_id, out_path):
     bundle_rid = match[0]["id"]
     # Replace the profile this script made last time, so the team does not
     # collect one stale profile per upload.
-    old = call("GET", "/v1/profiles?limit=200&filter[name]=" + urllib.parse.quote(name))
+    old = call("GET", "/v1/profiles?limit=200")
     for p in old.get("data", []):
-        call("DELETE", f"/v1/profiles/{p['id']}")
+        if p["attributes"]["name"].startswith(prefix):
+            call("DELETE", f"/v1/profiles/{p['id']}")
     d = call("POST", "/v1/profiles", {"data": {"type": "profiles",
         "attributes": {"name": name, "profileType": "IOS_APP_STORE"},
         "relationships": {
@@ -186,12 +191,24 @@ echo "Using Apple Distribution identity $IDENTITY_SHA"
 step "Creating the App Store provisioning profile"
 
 PROFILE=$WORK/profile.mobileprovision
-PROFILE_UUID=$(asc create_profile "$BUNDLE_ID" "$PROFILE_NAME" "$CERT_ID" "$PROFILE")
-for dir in "$HOME/Library/MobileDevice/Provisioning Profiles" \
-           "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+PROFILE_UUID=$(asc create_profile "$BUNDLE_ID" "$PROFILE_NAME" "$CERT_ID" "$PROFILE" "$PROFILE_PREFIX")
+
+PROFILE_DIRS=("$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+              "$HOME/Library/MobileDevice/Provisioning Profiles")
+
+# Remove earlier runs' profiles from this Mac, then install the new one.
+for dir in "${PROFILE_DIRS[@]}"; do
     mkdir -p "$dir"
+    for f in "$dir"/*.mobileprovision; do
+        [ -e "$f" ] || continue
+        name=$(security cms -D -i "$f" 2>/dev/null | plutil -extract Name raw -o - - 2>/dev/null || true)
+        case $name in "$PROFILE_PREFIX"*) rm -f "$f" ;; esac
+    done
     cp "$PROFILE" "$dir/$PROFILE_UUID.mobileprovision"
 done
+sleep 2
+[ -f "${PROFILE_DIRS[0]}/$PROFILE_UUID.mobileprovision" ] \
+    || fail "Xcode removed the new provisioning profile from ${PROFILE_DIRS[0]}. Quit Xcode and run again."
 
 # Every entitlement the build asks for must be in the profile, or the export
 # fails much later with a less helpful message.
