@@ -135,26 +135,3 @@ struct SampleWeatherProvider: WeatherProvider {
 struct UnavailableWeatherProvider: WeatherProvider {
     func currentWeather() async -> WeatherSnapshot? { nil }
 }
-
-/// Tries a real source first and falls back to sample data.
-///
-/// Development and staging only. WeatherKit cannot return anything until the
-/// capability is provisioned, and a permanently empty row would leave the
-/// design unreviewable for as long as that takes — so during development an
-/// unavailable reading becomes a plausible one. Production never substitutes:
-/// it shows the truth or shows nothing.
-struct DevelopmentWeatherProvider: WeatherProvider {
-
-    var live: WeatherProvider
-    var fallback: WeatherProvider = SampleWeatherProvider()
-
-    func currentWeather() async -> WeatherSnapshot? {
-        if let real = await live.currentWeather() { return real }
-        return await fallback.currentWeather()
-    }
-
-    func attribution() async -> WeatherAttributionInfo? {
-        await live.attribution()
-    }
-}
-

@@ -403,9 +403,9 @@ device's approximate location (asked for only when Home first needs it).
 - WeatherKit's terms require the Apple Weather mark and a legal link wherever
   its data is shown. Tapping the temperature shows both, and the Privacy page
   repeats them.
-- Release builds show a real reading or nothing. Development/Staging fall back
-  to a fixed sample reading when WeatherKit does not answer, so a sample
-  "21°, Partly cloudy" in a debug build does not prove WeatherKit is working.
+- Every build shows a real reading or nothing. Debug/simulator builds use
+  `com.memora.notebook.dev`, which has no WeatherKit capability, so they show
+  no weather; check it on the TestFlight build on a real device.
 
 ---
 

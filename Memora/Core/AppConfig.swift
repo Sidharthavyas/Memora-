@@ -162,16 +162,13 @@ extension AppConfig {
         apiBaseURL.appendingPathComponent("api/v1/health")
     }
 
-    /// Where Home's weather reading comes from in this build.
-    ///
-    /// WeatherKit needs a capability on a paid Apple Developer account plus the
-    /// `com.apple.developer.weatherkit` entitlement, and returns nothing until
-    /// both are provisioned. Release builds show the real reading or none at
-    /// all; development and staging fall back to sample data so the row can be
-    /// designed and reviewed before that provisioning happens.
+    /// Where Home's weather reading comes from: always the real WeatherKit
+    /// reading, or nothing. Development builds used to substitute a sample
+    /// "21°, Partly cloudy" when WeatherKit failed, which read as a real
+    /// temperature. Simulator/Debug builds (com.memora.notebook.dev) have no
+    /// WeatherKit capability, so they show no weather; the TestFlight/App
+    /// Store build (com.memora.notebook) shows the live reading.
     var weatherProvider: WeatherProvider {
-        showsDebugTools
-            ? DevelopmentWeatherProvider(live: WeatherKitProvider())
-            : WeatherKitProvider()
+        WeatherKitProvider()
     }
 }
