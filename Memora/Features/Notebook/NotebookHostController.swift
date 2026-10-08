@@ -468,7 +468,7 @@ final class NotebookHostController: UIViewController {
     /// Puts the overlay in sync with the Settings switch and with what the
     /// live window currently looks like.
     private func refreshDiagnostics() {
-        guard settings.showsNotebookDiagnostics else {
+        guard settings.showsNotebookDiagnostics, AppConfig.current.showsDebugTools else {
             diagnostics?.removeFromSuperview()
             diagnostics = nil
             return

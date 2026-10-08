@@ -37,12 +37,21 @@ struct WeatherKitProvider: WeatherProvider {
         self.locator = locator
     }
 
+    /// The longest Home will wait on WeatherKit once the location is known.
+    /// Without it, a request that never answers leaves the row blank for the
+    /// whole session and no sample can stand in for it in development.
+    private let requestDeadline: Duration = .seconds(10)
+
     func currentWeather() async -> WeatherSnapshot? {
         guard let placemark = await locator.currentPlace() else { return nil }
 
         do {
-            let weather = try await WeatherService.shared.weather(for: placemark.location)
-            let current = weather.currentWeather
+            // Only the current conditions: Home shows one temperature, and
+            // the full forecast (hourly, daily, air quality, alerts) is a far
+            // larger and slower request for data nothing reads.
+            let current = try await withDeadline(requestDeadline) {
+                try await WeatherService.shared.weather(for: placemark.location, including: .current)
+            }
             return WeatherSnapshot(
                 temperature: current.temperature.converted(to: .celsius),
                 symbolName: current.symbolName,
@@ -50,8 +59,8 @@ struct WeatherKitProvider: WeatherProvider {
                 placeName: placemark.name
             )
         } catch {
-            // The overwhelmingly likely causes are a missing entitlement or no
-            // network. Neither is worth a word to the reader.
+            // The overwhelmingly likely causes are a missing entitlement, no
+            // network or a timeout. None is worth a word to the reader.
             Log.info(Log.lifecycle, "weather unavailable: \(error.localizedDescription)")
             return nil
         }
@@ -66,6 +75,28 @@ struct WeatherKitProvider: WeatherProvider {
             markDarkURL: attribution.combinedMarkDarkURL,
             legalPageURL: attribution.legalPageURL
         )
+    }
+}
+
+// MARK: - Deadline
+
+private struct WeatherTimeout: LocalizedError {
+    var errorDescription: String? { "WeatherKit did not answer in time" }
+}
+
+/// Runs `operation`, giving up with `WeatherTimeout` after `deadline`.
+private func withDeadline<T: Sendable>(
+    _ deadline: Duration,
+    operation: @escaping @Sendable () async throws -> T
+) async throws -> T {
+    try await withThrowingTaskGroup(of: T.self) { group in
+        group.addTask { try await operation() }
+        group.addTask {
+            try await Task.sleep(for: deadline)
+            throw WeatherTimeout()
+        }
+        defer { group.cancelAll() }
+        return try await group.next()!
     }
 }
 

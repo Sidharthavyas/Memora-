@@ -39,7 +39,7 @@ struct NotebookView: View {
                 engine: engine,
                 toolState: toolState,
                 typingStyle: toolState.typingStyle,
-                showsDiagnostics: settings.showsNotebookDiagnostics,
+                showsDiagnostics: settings.showsNotebookDiagnostics && AppConfig.current.showsDebugTools,
                 pendingJump: engine.pendingJump,
                 settings: settings,
                 appearance: appearance,
