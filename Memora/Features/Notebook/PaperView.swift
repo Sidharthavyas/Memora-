@@ -92,7 +92,7 @@ final class PaperView: UIView {
         layer.shadowRadius = shadow.radius
         layer.shadowOpacity = shadow.opacity
 
-        let scale = max(1, zoomScale) * (window?.screen.scale ?? UIScreen.main.scale)
+        let scale = max(1, zoomScale) * max(traitCollection.displayScale, 1)
         let changed = paper != paperColor || rule != ruleColor || abs(scale - renderedScale) > 0.25
         paperColor = paper
         ruleColor = rule

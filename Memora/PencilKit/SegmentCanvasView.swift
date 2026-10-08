@@ -213,7 +213,7 @@ final class SegmentCanvasView: PKCanvasView {
     }
 
     func updateRenderScale(zoomScale: CGFloat) {
-        let target = min(max(1, zoomScale) * (window?.screen.scale ?? UIScreen.main.scale), 6)
+        let target = min(max(1, zoomScale) * max(traitCollection.displayScale, 1), 6)
         guard abs(contentScaleFactor - target) > 0.2 else { return }
         contentScaleFactor = target
         layer.contentsScale = target
