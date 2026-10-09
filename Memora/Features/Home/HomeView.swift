@@ -781,17 +781,22 @@ struct CalendarSyncCard: View {
                 if !isStacked { Spacer(minLength: 0) }
             }
 
-            Button(events.count > 1 ? "Add all \(events.count)" : "Add", action: onAddAll)
-                .font(MemoraFont.foot)
-                .fontWeight(.medium)
-                .foregroundStyle(.white)
-                .padding(.horizontal, isStacked ? 0 : 16)
-                .padding(.vertical, isStacked ? 11 : 9)
-                .frame(maxWidth: isStacked ? .infinity : nil)
-                .background(
-                    RoundedRectangle(cornerRadius: isStacked ? 14 : 999, style: .continuous)
-                        .fill(tokens.blue)
-                )
+            // Styling inside the label: the whole blue shape is the button.
+            Button(action: onAddAll) {
+                Text(events.count > 1 ? "Add all \(events.count)" : "Add")
+                    .font(MemoraFont.foot)
+                    .fontWeight(.medium)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, isStacked ? 0 : 16)
+                    .padding(.vertical, isStacked ? 11 : 9)
+                    .frame(maxWidth: isStacked ? .infinity : nil)
+                    .background(
+                        RoundedRectangle(cornerRadius: isStacked ? 14 : 999, style: .continuous)
+                            .fill(tokens.blue)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: isStacked ? 14 : 999, style: .continuous))
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -813,13 +818,19 @@ struct CalendarSyncCard: View {
                     .foregroundStyle(tokens.ink3)
             }
             Spacer(minLength: 0)
-            Button("Add") { onAdd(event) }
-                .font(MemoraFont.caption)
-                .fontWeight(.medium)
-                .foregroundStyle(tokens.blue)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 7)
-                .glassCapsule(.g1, interactive: true)
+            // The padding and glass live inside the label so the whole pill
+            // is the button, not just the word.
+            Button { onAdd(event) } label: {
+                Text("Add")
+                    .font(MemoraFont.caption)
+                    .fontWeight(.medium)
+                    .foregroundStyle(tokens.blue)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                    .glassCapsule(.g1, interactive: true)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
         }
         .padding(.vertical, 11)
         .overlay(alignment: .bottom) {

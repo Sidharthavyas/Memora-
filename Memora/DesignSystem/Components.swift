@@ -192,6 +192,10 @@ struct TaskRow: View {
     @Environment(\.tokens) private var tokens
     @Environment(\.memoraAppearance) private var appearance
 
+    /// 21pt at the default text size, growing with Dynamic Type so the
+    /// circle keeps pace with the task text beside it.
+    @ScaledMetric(relativeTo: .body) private var checkboxSize: CGFloat = 21
+
     var body: some View {
         HStack(alignment: .top, spacing: 13) {
             Button(action: onToggle) {
@@ -205,8 +209,13 @@ struct TaskRow: View {
                             .foregroundStyle(.white)
                     }
                 }
-                .frame(width: 21, height: 21)
+                .frame(width: checkboxSize, height: checkboxSize)
                 .padding(.top, 1)
+                // Touchable at 44pt whatever the drawn size; the negative
+                // padding hands the extra back so the row does not move.
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+                .padding(-(44 - checkboxSize) / 2)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(task.isDone ? "Mark as not done" : "Mark as done")
@@ -588,7 +597,7 @@ struct Pager: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            step(.back, enabled: page > 0) { onChange(page - 1) }
+            step(.back, label: "Previous page", enabled: page > 0) { onChange(page - 1) }
 
             Text(rangeLabel)
                 .font(MemoraFont.caption2)
@@ -597,7 +606,7 @@ struct Pager: View {
                 .frame(minWidth: 74)
                 .multilineTextAlignment(.center)
 
-            step(.chevron, enabled: page < pageCount - 1) { onChange(page + 1) }
+            step(.chevron, label: "Next page", enabled: page < pageCount - 1) { onChange(page + 1) }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(itemNoun.capitalized) pages")
@@ -613,6 +622,7 @@ struct Pager: View {
 
     private func step(
         _ icon: MemoraIcon,
+        label: String,
         enabled: Bool,
         action: @escaping () -> Void
     ) -> some View {
@@ -622,11 +632,16 @@ struct Pager: View {
         } label: {
             Glyph(icon, size: 11)
                 .foregroundStyle(enabled ? tokens.ink2 : tokens.ink4)
-                .frame(width: 28, height: 28)
+                // Drawn at 28pt, but touchable at Apple's 44pt minimum: the
+                // negative padding gives the extra back to the layout, so the
+                // row looks exactly as before.
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
+                .padding(-8)
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
+        .accessibilityLabel(label)
         // Pointer feedback on a Mac or with a trackpad; inert on touch.
         .hoverEffect(.highlight)
     }

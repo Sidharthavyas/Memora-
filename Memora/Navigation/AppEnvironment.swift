@@ -42,9 +42,12 @@ final class AppEnvironmentModel {
 
     let documentID: UUID
 
-    /// Convenience for the app: opens the on-disk store.
+    /// Convenience for the app: opens the on-disk store — or, under UI tests,
+    /// a fresh in-memory one so every test starts from the same notebook.
     convenience init() {
-        self.init(container: PersistenceController.makeContainer())
+        self.init(container: AppConfig.isUITesting
+            ? PersistenceController.makeInMemoryContainer()
+            : PersistenceController.makeContainer())
     }
 
     init(container: ModelContainer, aiClient: AIClient? = nil) {
@@ -66,7 +69,11 @@ final class AppEnvironmentModel {
         self.notificationService = NotificationService()
         // Weather is the one service the app can simply do without, so the
         // provider is chosen by whether this build can actually reach one.
-        self.weather = WeatherStore(provider: AppConfig.current.weatherProvider)
+        // UI tests run without weather: its location prompt is a system alert
+        // that would sit over whatever a test is trying to tap.
+        self.weather = WeatherStore(provider: AppConfig.isUITesting
+            ? UnavailableWeatherProvider()
+            : AppConfig.current.weatherProvider)
 
         let documentID = NotebookStore.canonicalPrimaryDocumentID
         self.documentID = documentID

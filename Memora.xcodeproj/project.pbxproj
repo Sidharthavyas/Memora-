@@ -18,11 +18,19 @@
 			remoteGlobalIDString = A1000200;
 			remoteInfo = Memora;
 		};
+		A1000803 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A1000900 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A1000200;
+			remoteInfo = Memora;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
 		A1000001 /* Memora.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Memora.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A1000002 /* MemoraTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MemoraTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1000003 /* MemoraUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MemoraUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A1000010 /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
 		A1000011 /* Dev.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Dev.xcconfig; sourceTree = "<group>"; };
 		A1000012 /* Staging.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Staging.xcconfig; sourceTree = "<group>"; };
@@ -56,9 +64,21 @@
 			path = Tests;
 			sourceTree = "<group>";
 		};
+		A1000104 /* UITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = UITests;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		A1000302 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		A1000300 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -81,6 +101,7 @@
 			children = (
 				A1000100 /* Memora */,
 				A1000101 /* Tests */,
+				A1000104 /* UITests */,
 				A1000401 /* Config */,
 				A1000402 /* Resources */,
 				A1000030 /* README.md */,
@@ -114,6 +135,7 @@
 			children = (
 				A1000001 /* Memora.app */,
 				A1000002 /* MemoraTests.xctest */,
+				A1000003 /* MemoraUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -161,6 +183,26 @@
 			productReference = A1000002 /* MemoraTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		A1000202 /* MemoraUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A1000503 /* Build configuration list for PBXNativeTarget "MemoraUITests" */;
+			buildPhases = (
+				A1000602 /* Sources */,
+				A1000302 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A1000802 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				A1000104 /* UITests */,
+			);
+			name = MemoraUITests;
+			productName = MemoraUITests;
+			productReference = A1000003 /* MemoraUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -175,6 +217,10 @@
 						CreatedOnToolsVersion = 16.0;
 					};
 					A1000201 = {
+						CreatedOnToolsVersion = 16.0;
+						TestTargetID = A1000200;
+					};
+					A1000202 = {
 						CreatedOnToolsVersion = 16.0;
 						TestTargetID = A1000200;
 					};
@@ -196,6 +242,7 @@
 			targets = (
 				A1000200 /* Memora */,
 				A1000201 /* MemoraTests */,
+				A1000202 /* MemoraUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -212,6 +259,13 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		A1000602 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		A1000600 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -229,6 +283,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		A1000802 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A1000200 /* Memora */;
+			targetProxy = A1000803 /* PBXContainerItemProxy */;
+		};
 		A1000800 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = A1000200 /* Memora */;
@@ -237,6 +296,54 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		A1001300 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.memora.notebook.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Memora;
+			};
+			name = Debug;
+		};
+		A1001301 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.memora.notebook.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Memora;
+			};
+			name = Release;
+		};
+		A1001302 /* Staging */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.memora.notebook.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Memora;
+			};
+			name = Staging;
+		};
 		A1001000 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = A1000011 /* Dev.xcconfig */;
@@ -420,6 +527,16 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		A1000503 /* Build configuration list for PBXNativeTarget "MemoraUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A1001300 /* Debug */,
+				A1001302 /* Staging */,
+				A1001301 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 		A1000500 /* Build configuration list for PBXNativeTarget "Memora" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

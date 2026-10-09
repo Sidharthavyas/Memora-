@@ -124,6 +124,15 @@ struct AppConfig: Sendable {
 
     enum Keys {
         static let baseURLOverride = "memora.debug.apiBaseURL"
+        static let uiTesting = "MemoraUITesting"
+    }
+
+    /// True when the UI test suite launched the app with `-MemoraUITesting YES`.
+    /// Development and staging builds only: a shipped app ignores the flag, so
+    /// nothing a user can do switches the real notebook to a throwaway store.
+    @MainActor
+    static var isUITesting: Bool {
+        current.showsDebugTools && UserDefaults.standard.bool(forKey: Keys.uiTesting)
     }
 
     /// Whether this build offers iCloud sync at all — `MemoraCloudSyncAvailable`
