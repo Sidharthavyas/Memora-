@@ -211,7 +211,13 @@ flowchart TD
 | Deploy backend | `cd backend && npm run deploy` |
 
 UI tests start the app with `-MemoraUITesting YES`: a fresh in-memory notebook
-with sample notes and no weather. That flag only works in development builds.
+with sample notes and no weather. `-MemoraUITestNote "Call Rahul tomorrow at 5
+pm"` types one line onto page 1 instead of the sample notes. Both only work in
+development builds.
+
+The handwriting-intelligence tests and their measured baselines are in
+**`TEST_REPORT.md`**. Calendar tests need the simulator's calendar access
+granted first (commands at the top of that file).
 
 **Optional Claude Code skills for Apple work** (testing, App Store, SwiftUI
 guidance). The marketplace is named `indie-apple-stack`, and the testing skills

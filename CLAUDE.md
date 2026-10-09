@@ -84,3 +84,13 @@ screen at a time.
 - Run: `xcodebuild test -scheme Memora -destination 'platform=iOS Simulator,name=iPad Pro 13-inch (M5)'`
   (also run on an iPhone simulator). Full suite ≈ 10 min.
 - Backend: `cd backend && npm test`.
+- Core-intelligence suites (see `TEST_REPORT.md` for baselines and the bug
+  list): `SemanticUnderstandingTests` (text → meaning, fixed timezone),
+  `RecognitionPipelineTests` (NotebookEngine with a scripted OCR engine —
+  stale readings, undo, erase), `HandwritingCorpusTests` (real Vision on
+  SYNTHETIC handwriting, CER/WER floors), `SummaryIntegrityTests` (staleness,
+  failures, grounding), `EventKitIntegrationTests` (real EventKit; needs
+  `simctl privacy … grant calendar/reminders`, otherwise skipped),
+  `UITests/CalendarFlowUITests` (typed fixture via `-MemoraUITestNote`).
+- Don't loosen a threshold in `HandwritingCorpusTests` without a measured
+  reason recorded next to it. Synthetic numbers are not real-hand accuracy.

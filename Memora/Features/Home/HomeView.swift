@@ -47,6 +47,7 @@ struct HomeView: View {
     @State private var lastWritingPage: Int?
     @State private var calendarDraft: CalendarEventDraft?
     @State private var calendarBatch: CalendarBatchDraft?
+    @State private var remindersInFlight: Set<UUID> = []
     /// Which page of open tasks the aside is showing.
     @State private var taskPage = 0
     /// True while the reader's own "summarise now" request is in flight.
@@ -486,7 +487,12 @@ struct HomeView: View {
     }
 
     private func remind(_ task: NoteTask) {
+        // A second tap while the first save is still in flight would file a
+        // second reminder: the chip only disappears once the first succeeds.
+        guard !task.isInReminders, !remindersInFlight.contains(task.id) else { return }
+        remindersInFlight.insert(task.id)
         Task {
+            defer { remindersInFlight.remove(task.id) }
             let result = await reminderService.add(title: task.text, due: task.dueDate, notes: nil)
             switch result {
             case .success(let identifier):

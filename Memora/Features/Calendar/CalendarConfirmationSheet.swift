@@ -137,6 +137,9 @@ struct CalendarConfirmationSheet: View {
     @State private var selectedCalendarID: String?
     @State private var isSaving = false
     @State private var errorMessage: String?
+    /// Set once the event is in Calendar. From then on the sheet can only be
+    /// closed: a second Add would create a second event.
+    @State private var eventSaved = false
 
     init(draft: CalendarEventDraft, onSaved: @escaping (CalendarSaveOutcome) -> Void) {
         self.initialDraft = draft
@@ -205,9 +208,14 @@ struct CalendarConfirmationSheet: View {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") { save() }
-                        .fontWeight(.semibold)
-                        .disabled(!canSave || isSaving)
+                    if eventSaved {
+                        Button("Done") { dismiss() }
+                            .fontWeight(.semibold)
+                    } else {
+                        Button("Add") { save() }
+                            .fontWeight(.semibold)
+                            .disabled(!canSave || isSaving)
+                    }
                 }
             }
             .task { await prepareAccess() }
@@ -285,7 +293,7 @@ struct CalendarConfirmationSheet: View {
     }
 
     private func save() {
-        guard !isSaving else { return }
+        guard !isSaving, !eventSaved else { return }
         guard let calendar = calendarService.writableCalendars.first(where: {
             $0.calendarIdentifier == selectedCalendarID
         }) else {
@@ -327,6 +335,7 @@ struct CalendarConfirmationSheet: View {
                         reminderIdentifier = id
                     case .failure(let error):
                         isSaving = false
+                        eventSaved = true
                         onSaved(
                             CalendarSaveOutcome(
                                 draft: draft,

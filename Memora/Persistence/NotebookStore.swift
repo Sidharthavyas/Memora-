@@ -1255,6 +1255,9 @@ actor NotebookStore {
 
         var incomingTaskKeys = Set<String>()
         for task in result.tasks {
+            // Never an action the reader did not write. A paraphrase shares
+            // words with the writing; an invention does not.
+            guard Self.isGrounded(task.text, in: dayNotes) else { continue }
             guard let note = Self.attribute(
                 task.text,
                 declared: task.sourceNoteID,
@@ -1324,6 +1327,7 @@ actor NotebookStore {
 
         var incomingEventKeys = Set<String>()
         for event in result.events {
+            guard Self.isGrounded(event.title, in: dayNotes) else { continue }
             guard let note = Self.attribute(
                 event.title,
                 declared: event.sourceNoteID,
@@ -1623,6 +1627,33 @@ actor NotebookStore {
         // Nothing in the day's writing resembles it. Rather than lose it, it
         // goes to the note the reader wrote first — every item stays reachable.
         return best?.note ?? dayNotes[0]
+    }
+
+    /// Words that say nothing about *what* an item is, so they cannot make
+    /// an invented item look like the reader's.
+    private static let groundingStopWords: Set<String> = [
+        "the", "and", "for", "with", "about", "from", "into", "this", "that",
+        "then", "than", "them", "they", "your", "you", "our", "are", "was",
+        "were", "will", "have", "has", "had", "not", "but", "all", "any",
+        "can", "get", "got", "let", "make", "need", "needs", "should", "must",
+        "today", "tomorrow", "tonight", "week", "next", "before", "after",
+        "call", "send", "meet", "meeting", "task", "todo", "remind", "reminder"
+    ]
+
+    /// True when an item the summary proposes shares at least one meaningful
+    /// word with what the reader actually wrote that day.
+    ///
+    /// The model is told not to invent actions and usually does not; this is
+    /// the check that does not depend on it obeying. Paraphrases pass ("Go
+    /// through the supplier invoices" for "spoke to the auditors about the
+    /// supplier invoices"); an invention does not ("Book flights to Paris").
+    static func isGrounded(_ text: String, in dayNotes: [Note]) -> Bool {
+        let wanted = matchableWords(text).subtracting(groundingStopWords)
+        guard !wanted.isEmpty else { return false }
+        let written = dayNotes.reduce(into: Set<String>()) {
+            $0.formUnion(matchableWords($1.recognisedText).subtracting(groundingStopWords))
+        }
+        return !wanted.isDisjoint(with: written)
     }
 
     /// Words long enough to mean something when matching an item to a note.

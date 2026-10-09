@@ -38,6 +38,8 @@ class MemoraUITestCase: XCTestCase {
         var contentSize: String?
         var rightToLeft = false
         var reduceMotion = false
+        /// Typed onto page 1 instead of the sample notebook (-MemoraUITestNote).
+        var note: String?
     }
 
     func launch(_ options: LaunchOptions = LaunchOptions()) {
@@ -47,6 +49,7 @@ class MemoraUITestCase: XCTestCase {
         if options.dark { args += ["-memora.appearance.theme", "dark"] }
         if let size = options.contentSize { args += ["-UIPreferredContentSizeCategoryName", size] }
         if options.reduceMotion { args += ["-memora.a11y.reduceMotion", "YES"] }
+        if let note = options.note { args += ["-MemoraUITestNote", note] }
         if options.rightToLeft {
             args += ["-AppleTextDirection", "YES", "-NSForceRightToLeftWritingDirection", "YES"]
         }

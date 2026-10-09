@@ -550,6 +550,11 @@ final class NotebookEngine {
         dirtySegmentIDs.insert(segmentID)
         fileUnderToday(segment)
         scheduleAutosave()
+        // Undo, redo and anything else that changes the ink without a pen
+        // stroke ending must be read again too — otherwise the note keeps
+        // the text of strokes that are no longer on the page. Debounced per
+        // segment, so a burst of undos costs one reading.
+        if !isWriting { scheduleRecognition(for: segmentID) }
     }
 
     /// Files a page under today, the first time anything lands on it.
@@ -809,7 +814,8 @@ final class NotebookEngine {
         // in local search forever. For non-empty drawings, disabling
         // recognition leaves the last derived text untouched.
         if drawing.strokes.isEmpty {
-            let removedHandwritingTasks = await store.reconcileNotes(
+            guard !Task.isCancelled, segment.drawing == drawing else { return }
+        let removedHandwritingTasks = await store.reconcileNotes(
                 documentID: documentID,
                 segmentID: segmentID,
                 sourceKind: .handwriting,
@@ -879,7 +885,11 @@ final class NotebookEngine {
             )
             let text = reading.text
 
-            guard !Task.isCancelled else { return }
+            // A reading of ink that is no longer on the page must never be
+            // saved over a newer one. Vision cannot be interrupted, so new
+            // strokes, an erase or an undo can land while it works; the pass
+            // that change scheduled will read the current ink instead.
+            guard !Task.isCancelled, segment.drawing == drawing else { return }
 
             // 3. Attach the text to the note that owns this place on the page,
             //    creating the note if this is new writing. Source kind keeps
@@ -933,6 +943,7 @@ final class NotebookEngine {
             }
         }
 
+        guard !Task.isCancelled, segment.drawing == drawing else { return }
         let removedHandwritingTasks = await store.reconcileNotes(
             documentID: documentID,
             segmentID: segmentID,

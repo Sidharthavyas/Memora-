@@ -100,10 +100,14 @@ final class AppEnvironmentModel {
         await store.ensurePrimaryDocument(id: documentID)
         // The approved sample notes are development/staging fixtures only.
         // Production always starts with the user's own empty notebook.
-        if AppConfig.current.showsDebugTools {
+        let fixture = AppConfig.uiTestNote
+        if AppConfig.current.showsDebugTools, fixture == nil {
             await SeedData.seedIfNeeded(store: store, documentID: documentID)
         }
         await engine.open()
+        if let fixture, let firstPage = engine.segmentOrder.first {
+            engine.typedTextChanged(inSegment: firstPage, text: fixture, style: .default)
+        }
         await engine.requestRestoreLastViewed()
         await intelligence.connectivityRestored()
     }

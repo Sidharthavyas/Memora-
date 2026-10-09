@@ -125,6 +125,20 @@ struct AppConfig: Sendable {
     enum Keys {
         static let baseURLOverride = "memora.debug.apiBaseURL"
         static let uiTesting = "MemoraUITesting"
+        static let uiTestNote = "MemoraUITestNote"
+    }
+
+    /// Under UI tests only: a line to type onto the first page instead of the
+    /// sample notebook, so a test controls exactly what is read (the sample's
+    /// dates are relative to launch and drift past their times). Typed text
+    /// goes through the same reading, extraction and detection as handwriting,
+    /// minus Vision.
+    @MainActor
+    static var uiTestNote: String? {
+        guard isUITesting,
+              let text = UserDefaults.standard.string(forKey: Keys.uiTestNote),
+              !text.isEmpty else { return nil }
+        return text
     }
 
     /// True when the UI test suite launched the app with `-MemoraUITesting YES`.

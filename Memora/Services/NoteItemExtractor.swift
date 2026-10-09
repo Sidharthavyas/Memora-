@@ -197,10 +197,14 @@ struct NoteItemExtractor {
             // Handwriting reaches here one character short of correct, and the
             // words that have to be exact are precisely the ones a date
             // detector reads. Repair those before detection, not after.
-            let body = repairDateWords(in: stripped, dictionary: dictionary)
-            guard body.count >= 3, body.count <= maxLineLength else { continue }
+            let repaired = repairDateWords(in: stripped, dictionary: dictionary)
+            guard repaired.count >= 3, repaired.count <= maxLineLength else { continue }
 
-            let schedule = schedule(in: body, detector: detector, calendar: calendar)
+            // "Call Priya at 5 pm and send the report by tomorrow morning" is
+            // two jobs with two times. Each clause is read as its own line.
+            for body in clauses(of: repaired) {
+
+            let schedule = schedule(in: body, detector: detector, calendar: calendar, now: now)
             let subject = subject(of: body, removing: schedule?.ranges ?? [])
             // A bare date with nothing else on the line names no task and no
             // event. Keeping it would put "Tomorrow" in the reader's aside.
@@ -213,21 +217,29 @@ struct NoteItemExtractor {
             guard looksLikeLanguage(subject, dictionary: dictionary) else { continue }
 
             let scanned = normalised(body)
+
+            // "Do not schedule anything on Sunday", "No meetings on Sunday":
+            // the reader is ruling something out. Nothing is made of it.
+            if negatesScheduling(scanned) { continue }
+
             let isTask = looksLikeTask(
                 subject: subject,
                 line: scanned,
                 hadListMarker: marked.hadMarker
             )
-            let isEvent = schedule.map {
+            // A cancellation is never the thing it cancels. "Cancel tomorrow's
+            // meeting" may be something to do; it is not a meeting to add.
+            let cancels = cancellationCues.contains { contains($0, in: scanned) }
+            let isEvent = !cancels && (schedule.map {
                 looksLikeEvent(line: scanned, hasTime: $0.hasTime, subject: subject, isTask: isTask)
-            } ?? false
+            } ?? false)
 
             if isEvent, let schedule, result.events.count < maxItemsPerKind {
                 result.events.append(
                     Event(
                         title: headline(subject),
                         startDate: schedule.date,
-                        durationMinutes: 60,
+                        durationMinutes: schedule.durationMinutes.map { min(max($0, 15), 24 * 60) } ?? 60,
                         isAllDay: !schedule.hasTime
                     )
                 )
@@ -270,6 +282,7 @@ struct NoteItemExtractor {
                     hasTime: schedule.hasTime
                 )
                 anchorIsLocal = true
+            }
             }
         }
 
@@ -594,6 +607,47 @@ struct NoteItemExtractor {
         return referringPhrases.contains(where: { lowered.contains($0) }) ? .qualified : nil
     }
 
+    // MARK: - Clauses, cancellations and negations
+
+    /// A line split where a second, independent job begins: "… and send the
+    /// report …", "…; call Priya". Only when the second part opens with an
+    /// action verb and the first part is a job of its own, so "milk and
+    /// eggs" and "meeting with Ana and Ben" stay whole.
+    static func clauses(of line: String) -> [String] {
+        let separators = [" and then ", ", and ", " and ", "; "]
+        for separator in separators {
+            guard let range = line.range(of: separator, options: .caseInsensitive) else { continue }
+            let head = String(line[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let tail = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            let tailFirst = tail.split(separator: " ").first.map { String($0).lowercased() } ?? ""
+            let headFirst = head.split(separator: " ").first.map { String($0).lowercased() } ?? ""
+            guard actionVerbs.contains(tailFirst),
+                  actionVerbs.contains(headFirst),
+                  head.split(separator: " ").count >= 2,
+                  tail.split(separator: " ").count >= 2
+            else { continue }
+            return [head] + clauses(of: tail)
+        }
+        return [line]
+    }
+
+    private static let cancellationCues = [
+        "cancel", "cancelled", "canceled", "cancelling", "canceling",
+        "call off", "called off", "calling off", "scrap", "scrapped"
+    ]
+
+    private static let negationPattern = try? NSRegularExpression(
+        pattern: "\\b(do not|dont|don t|never|no)\\s+(schedule|book|plan|arrange|set up|meetings?|calls?|appointments?|plans?)\\b",
+        options: []
+    )
+
+    /// "Do not schedule anything", "no meetings", "never book …".
+    static func negatesScheduling(_ normalisedLine: String) -> Bool {
+        guard let pattern = negationPattern else { return false }
+        let ns = normalisedLine as NSString
+        return pattern.firstMatch(in: normalisedLine, range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
     // MARK: - Classification
 
     /// Verbs that open a line the reader is telling themselves to do. Matched
@@ -625,7 +679,8 @@ struct NoteItemExtractor {
         "need to", "needs to", "have to", "has to", "must", "should",
         "don't forget", "do not forget", "remember to", "remember that",
         "to-do", "todo", "action item", "follow up", "followup", "make sure",
-        "chase up", "sort out", "deal with", "get this done", "by eod", "due"
+        "chase up", "sort out", "deal with", "get this done", "by eod", "due",
+        "deadline"
     ]
 
     /// Nouns that name something happening at a time rather than something to
@@ -734,7 +789,11 @@ struct NoteItemExtractor {
         "january", "february", "march", "april", "may", "june", "july",
         "august", "september", "october", "november", "december",
         "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
-        "noon", "midnight", "midday", "morning", "afternoon", "evening", "night"
+        "noon", "midnight", "midday", "morning", "afternoon", "evening", "night",
+        // Not dates, but the words that decide what a dated line *is*. A
+        // misread "deadlone" otherwise fails the language check and takes an
+        // intact "03/04/2027" down with it.
+        "deadline", "meeting", "appointment", "dentist", "doctor", "remind"
     ]
 
     /// Repairs date words that recognition nearly got right, and rejoins ones
@@ -1040,42 +1099,79 @@ struct NoteItemExtractor {
         let hasTime: Bool
         /// The parts of the line the date occupied, removed from the subject.
         let ranges: [NSRange]
+        /// Minutes, when the writing gave a range ("from 11 pm to 1 am").
+        var durationMinutes: Int? = nil
     }
 
     private static func schedule(
         in line: String,
         detector: NSDataDetector,
-        calendar: Calendar
+        calendar: Calendar,
+        now: Date
     ) -> Schedule? {
         let ns = line as NSString
+
+        // "in 20 minutes", "in 2 hours": the data detector does not read a
+        // relative offset at all, so without this the time the reader asked
+        // for was silently dropped. Measured from `now`, the moment of reading.
+        if let offset = relativeOffset(in: line) {
+            return Schedule(
+                date: now.addingTimeInterval(offset.seconds),
+                hasTime: true,
+                ranges: [expanded(offset.range, in: ns)]
+            )
+        }
+
         let matches = detector
             .matches(in: line, options: [], range: NSRange(location: 0, length: ns.length))
             .filter { $0.date != nil }
         guard !matches.isEmpty else { return nil }
 
+        let scanned = normalised(line)
+        let isReschedule = rescheduleCues.contains { contains($0, in: scanned) }
+
         var dayMatch: NSTextCheckingResult?
         var timeMatch: NSTextCheckingResult?
         var ranges: [NSRange] = []
+        var resolved: [NSRange: Date] = [:]
+        var rangeMinutes: Int?
 
         for match in matches {
             let fragment = ns.substring(with: match.range)
             let carriesDay = namesADay(fragment)
             let carriesTime = namesATime(fragment)
-            guard carriesDay || carriesTime else { continue }
+            guard carriesDay || carriesTime, var date = match.date else { continue }
+
+            // The detector reads "before 15 October" as a span from now to the
+            // 15th and reports its *start* — today. A deadline is the end.
+            if match.duration > 0, deadlineWords.contains(where: { fragment.lowercased().hasPrefix($0) }) {
+                date = date.addingTimeInterval(match.duration)
+            } else if match.duration > 0, carriesTime {
+                if isReschedule {
+                    // "moved from 2 pm to 4 pm": the meeting is now at 4.
+                    date = date.addingTimeInterval(match.duration)
+                } else if rangeMinutes == nil {
+                    // "from 11 pm to 1 am": a start and a real length.
+                    rangeMinutes = Int(match.duration / 60)
+                }
+            }
+            resolved[match.range] = date
             if carriesDay, dayMatch == nil { dayMatch = match }
             if carriesTime, timeMatch == nil { timeMatch = match }
-            ranges.append(match.range)
+            ranges.append(expanded(match.range, in: ns))
         }
+
+        func date(of match: NSTextCheckingResult) -> Date? { resolved[match.range] ?? match.date }
 
         // "12 PM" on its own line is a time; "next week" is a day. Anything
         // the detector matched that reads as neither is left in the subject.
         switch (dayMatch, timeMatch) {
         case let (day?, time?) where day.range == time.range:
-            guard let date = day.date else { return nil }
-            return Schedule(date: date, hasTime: true, ranges: ranges)
+            guard let date = date(of: day) else { return nil }
+            return Schedule(date: date, hasTime: true, ranges: ranges, durationMinutes: rangeMinutes)
 
         case let (day?, time?):
-            guard let dayDate = day.date, let timeDate = time.date else { return nil }
+            guard let dayDate = date(of: day), let timeDate = date(of: time) else { return nil }
             let clock = calendar.dateComponents([.hour, .minute], from: timeDate)
             let merged = calendar.date(
                 bySettingHour: clock.hour ?? allDayHour,
@@ -1083,22 +1179,90 @@ struct NoteItemExtractor {
                 second: 0,
                 of: dayDate
             )
-            return Schedule(date: merged ?? dayDate, hasTime: true, ranges: ranges)
+            return Schedule(date: merged ?? dayDate, hasTime: true, ranges: ranges, durationMinutes: rangeMinutes)
 
         case let (day?, nil):
-            guard let dayDate = day.date else { return nil }
+            guard let dayDate = date(of: day) else { return nil }
             let normalised = calendar.date(
                 bySettingHour: allDayHour, minute: 0, second: 0, of: dayDate
             )
             return Schedule(date: normalised ?? dayDate, hasTime: false, ranges: ranges)
 
         case let (nil, time?):
-            guard let date = time.date else { return nil }
-            return Schedule(date: date, hasTime: true, ranges: ranges)
+            guard let date = date(of: time) else { return nil }
+            return Schedule(date: date, hasTime: true, ranges: ranges, durationMinutes: rangeMinutes)
 
         case (nil, nil):
             return nil
         }
+    }
+
+    /// Words that make a dated span a deadline: the date that matters is the
+    /// end of it.
+    private static let deadlineWords = ["before", "by", "until", "till", "no later than"]
+
+    /// A meeting that moved. With two times on the line, the one it moved
+    /// *to* is the one that counts.
+    private static let rescheduleCues = [
+        "moved", "move", "rescheduled", "reschedule", "pushed", "postponed",
+        "shifted", "changed", "brought forward"
+    ]
+
+    private static let numberWords: [String: Double] = [
+        "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+        "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "fifteen": 15,
+        "twenty": 20, "thirty": 30, "forty": 40, "forty-five": 45, "fortyfive": 45,
+        "fifty": 50, "sixty": 60, "ninety": 90
+    ]
+
+    private static let relativePattern = try? NSRegularExpression(
+        pattern: "\\bin\\s+(\\d{1,3}|a|an|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|forty|forty-five|fifty|sixty|ninety|half an)\\s*(minutes?|mins?|hours?|hrs?|hour)\\b",
+        options: [.caseInsensitive]
+    )
+
+    /// "in 20 minutes" → 1200 seconds and where it was written.
+    static func relativeOffset(in line: String) -> (seconds: TimeInterval, range: NSRange)? {
+        guard let pattern = relativePattern else { return nil }
+        let ns = line as NSString
+        guard let match = pattern.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else {
+            return nil
+        }
+        let amountText = ns.substring(with: match.range(at: 1)).lowercased()
+        let unit = ns.substring(with: match.range(at: 2)).lowercased()
+        let amount: Double
+        if amountText == "half an" {
+            amount = 0.5
+        } else if let value = Double(amountText) ?? numberWords[amountText] {
+            amount = value
+        } else {
+            return nil
+        }
+        let minutes = unit.hasPrefix("h") ? amount * 60 : amount
+        guard minutes > 0, minutes <= 60 * 24 * 7 else { return nil }
+        return (minutes * 60, match.range)
+    }
+
+    /// A date's range widened over the words that only made sense attached to
+    /// it: the preposition before ("at 5 pm", "by Monday") and a possessive
+    /// after ("tomorrow's"). Without this the subject kept "Call Rahul at" or
+    /// "Cancel 's meeting".
+    private static func expanded(_ range: NSRange, in ns: NSString) -> NSRange {
+        var start = range.location
+        var end = NSMaxRange(range)
+
+        let before = ns.substring(to: start) as NSString
+        if let preposition = try? NSRegularExpression(
+            pattern: "\\b(at|on|by|before|until|till|from|for|in|this|next|due)\\s*$",
+            options: [.caseInsensitive]
+        ), let hit = preposition.firstMatch(in: before as String, range: NSRange(location: 0, length: before.length)) {
+            start = hit.range.location
+        }
+
+        let after = ns.substring(from: end)
+        for possessive in ["'s", "\u{2019}s"] where after.hasPrefix(possessive) {
+            end += (possessive as NSString).length
+        }
+        return NSRange(location: start, length: end - start)
     }
 
     private static let timePattern = try? NSRegularExpression(
@@ -1214,12 +1378,19 @@ struct NoteItemExtractor {
             .filter { !$0.isEmpty }
             .joined(separator: " ")
 
+        // A separator left alone where a date used to be: "integration , but".
+        text = text.replacingOccurrences(of: " ,", with: ",")
+            .replacingOccurrences(of: " .", with: ".")
+            .replacingOccurrences(of: " ;", with: ";")
+
         // Prepositions and separators the date left behind at either end.
-        let edges = ["on", "at", "by", "from", "for", "in", "this", "next", "of", "-", "–", "—", ",", ":", ";", "@", "·"]
+        let edges = ["on", "at", "by", "before", "until", "from", "for", "in", "this", "next", "of", "to", "-", "–", "—", ",", ":", ";", "@", "·"]
         var didTrim = true
         while didTrim {
             didTrim = false
-            text = text.trimmingCharacters(in: CharacterSet(charactersIn: " -–—,:;·@"))
+            // A sentence's full stop is not part of what the reader has to do.
+            // "?" stays: a question is told apart from a task by it.
+            text = text.trimmingCharacters(in: CharacterSet(charactersIn: " -–—,:;·@.!"))
             let words = text.split(separator: " ").map(String.init)
             guard words.count > 1 else { break }
             if let first = words.first, edges.contains(first.lowercased()) {
