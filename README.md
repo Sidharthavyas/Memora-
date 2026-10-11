@@ -312,8 +312,8 @@ xcconfig files or Info.plist.
 
 Development defaults to `http://127.0.0.1:8787`. On a physical iPad using a
 local Worker, set the debug `MemoraAPIBaseURL` override to the Mac's reachable
-LAN address. Staging/production xcconfigs deliberately use reserved `.example`
-origins until the operator replaces them with the deployed HTTPS Worker URL.
+LAN address. Staging and production point at the deployed Worker,
+`https://memora-api.memora-worker.workers.dev`.
 
 `Config/LocalOverrides.xcconfig` is the place for that override, and for
 anything else specific to one machine — signing team, personal bundle
@@ -355,26 +355,59 @@ cd backend && npm run dev:lan
 
 ## CloudKit / iCloud sync
 
-The iCloud setting is backed by a real SwiftData CloudKit configuration, not a
-visual-only switch. It is applied at app launch, so changing the setting takes
-effect after restarting Memora.
-
-Before device/TestFlight use, the signing team must own/configure the CloudKit
-container declared in `Config/Base.xcconfig`:
+iCloud sync is fully built but **ships off**, by a build setting rather than a
+user toggle:
 
 ```text
+// Config/Base.xcconfig
+MemoraCloudSyncAvailable = NO
 ICLOUD_CONTAINER_IDENTIFIER = iCloud.com.memora.notebook
 ```
 
-If that identifier is not available to your Apple Developer team, change it in
-the xcconfig and entitlements to one you own. Configure the container in Xcode,
-test two-device synchronization, inspect the development schema and promote the
-production schema before shipping.
+With `NO`, the store never opens with CloudKit, the app is signed with
+`Config/Memora.entitlements` (WeatherKit only), and Settings shows iCloud Sync
+as a fixed "On this device". The sync code and the CloudKit-compatible model
+(every attribute defaulted, every relationship optional, no unique
+constraints) stay in place. Turning sync on:
+
+1. In Certificates, Identifiers & Profiles, create the iCloud container
+   `iCloud.com.memora.notebook`, enable **iCloud** (CloudKit) on the
+   `com.memora.notebook` App ID and assign the container to it.
+2. Set `MemoraCloudSyncAvailable = YES`. The build then signs with
+   `Config/MemoraCloud.entitlements` (iCloud + WeatherKit). Run a development
+   build once so SwiftData creates the schema.
+3. In the CloudKit Console (icloud.developer.apple.com), **Deploy Schema
+   Changes to Production**. A TestFlight/App Store build talks to the
+   Production environment and cannot sync without this step.
+4. Bump the build number, archive, upload, and test two devices on the same
+   Apple Account before release.
+
+Once available, the in-app toggle is backed by a real SwiftData CloudKit
+configuration and changes take effect after restarting Memora.
 
 If CloudKit startup fails, Memora falls back to the persistent **local** SwiftData
 store. If the local persistent store itself cannot be opened, the app presents a
 recovery state and blocks new writing rather than pretending an in-memory
 notebook is durable.
+
+## Weather (WeatherKit)
+
+Home shows the current temperature beside the date, from WeatherKit and the
+device's approximate location (asked for only when Home first needs it).
+
+- The App ID needs the **WeatherKit** capability (Certificates, Identifiers &
+  Profiles → Identifiers → the App ID → Capabilities *and* App Services), and
+  both entitlements files carry `com.apple.developer.weatherkit`.
+  New WeatherKit registrations can take up to about 30 minutes to start
+  answering.
+- WeatherKit's terms require the Apple Weather mark and a legal link wherever
+  its data is shown. Tapping the temperature shows both, and the Privacy page
+  repeats them.
+- Every reading is real; no build shows a sample. Release builds use
+  WeatherKit only. Debug/staging builds (`com.memora.notebook.dev`, which has
+  no WeatherKit capability) fall back to Open-Meteo's free, keyless API, so the
+  Simulator still shows a live temperature. Open-Meteo's free tier is
+  non-commercial, so it stays out of the App Store build.
 
 ---
 

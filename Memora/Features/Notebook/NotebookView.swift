@@ -39,6 +39,8 @@ struct NotebookView: View {
                 engine: engine,
                 toolState: toolState,
                 typingStyle: toolState.typingStyle,
+                showsDiagnostics: settings.showsNotebookDiagnostics && AppConfig.current.showsDebugTools,
+                pendingJump: engine.pendingJump,
                 settings: settings,
                 appearance: appearance,
                 bridge: hostBridge,
@@ -81,17 +83,30 @@ struct NotebookView: View {
             .padding(.trailing, 18)
             .padding(.top, appearance.density == .phone ? 60 : 44)
 
-            // Context controls live just above the writing toolbar and use
-            // the same glass language as the approved prototype.
+            // Which page this is, and the way to the next one. Sits directly
+            // above the writing toolbar, in the same glass language.
+            VStack {
+                Spacer()
+                NotebookPageRail(
+                    context: engine.pageContext,
+                    isHidden: toolState.isChromeHidden,
+                    onPrevious: { engine.goToPreviousPage() },
+                    onNext: { engine.goToNextPage() }
+                )
+                .padding(.bottom, railBottomPadding)
+            }
+
+            // Context controls live just above the page rail and use the same
+            // glass language as the approved prototype.
             VStack {
                 Spacer()
                 if toolState.isTypingMode {
                     TypingFormatBar(toolState: toolState)
-                        .padding(.bottom, appearance.density == .phone ? 148 : 82)
+                        .padding(.bottom, contextBarBottomPadding)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 } else if toolState.tool == .shapes {
                     ShapePalette(toolState: toolState)
-                        .padding(.bottom, appearance.density == .phone ? 148 : 82)
+                        .padding(.bottom, contextBarBottomPadding)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
@@ -153,6 +168,24 @@ struct NotebookView: View {
         }
     }
 
+    // MARK: - Bottom stack metrics
+    //
+    // Three bars can share the bottom edge: the toolbar, the page rail above
+    // it, and a context bar above that. They are separate ZStack layers rather
+    // than one VStack because the toolbar's position is transcribed from the
+    // approved design and must not move when the others appear — so each one
+    // measures up from the bottom instead.
+
+    /// Just above the writing toolbar.
+    private var railBottomPadding: CGFloat {
+        appearance.density == .phone ? 148 : 82
+    }
+
+    /// Above the page rail, which is itself above the toolbar.
+    private var contextBarBottomPadding: CGFloat {
+        railBottomPadding + (appearance.density == .regular ? 56 : 52)
+    }
+
     // MARK: - Pencil hover
 
     @ViewBuilder
@@ -186,6 +219,12 @@ struct NotebookView: View {
             ForEach(placedMarkers(inViewportHeight: geo.size.height)) { placed in
                 MarginMarkerChip(marker: placed.marker) {
                     activeMarker = placed.marker
+                } onSwipeAway: {
+                    let marker = placed.marker
+                    Task {
+                        let message = await engine.swipeAway(marker)
+                        toast.show(message)
+                    }
                 }
                 .position(x: markerX(in: geo.size.width), y: placed.y)
                 .transition(.opacity.combined(with: .offset(x: -10)))
@@ -278,10 +317,44 @@ struct NotebookView: View {
 struct MarginMarkerChip: View {
     let marker: MarginMarker
     let action: () -> Void
+    /// Swiped left: the chip goes, and what it pointed at is kept in Tasks.
+    var onSwipeAway: (() -> Void)? = nil
 
     @Environment(\.tokens) private var tokens
+    @State private var dragX: CGFloat = 0
+
+    /// Far enough left that it was meant, short of a stray graze.
+    private let swipeThreshold: CGFloat = 44
 
     var body: some View {
+        chip
+            .offset(x: min(0, dragX))
+            .opacity(1 - Double(min(1, max(0, -dragX) / 120)) * 0.6)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        // Only a leftward, mostly horizontal drag moves the chip.
+                        guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                        dragX = value.translation.width
+                    }
+                    .onEnded { value in
+                        if value.translation.width < -swipeThreshold,
+                           abs(value.translation.width) > abs(value.translation.height),
+                           let onSwipeAway {
+                            withAnimation(.easeOut(duration: 0.18)) { dragX = -160 }
+                            Haptics.shared.selectionChanged()
+                            onSwipeAway()
+                        } else {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { dragX = 0 }
+                        }
+                    }
+            )
+            .accessibilityAction(named: Text(marker.kind == .manual ? "Add to Tasks and hide" : "Keep in Tasks and hide")) {
+                onSwipeAway?()
+            }
+    }
+
+    private var chip: some View {
         Button(action: action) {
             HStack(spacing: 6) {
                 Circle()
@@ -347,6 +420,31 @@ struct NotebookCanvasHost: UIViewControllerRepresentable {
     /// Reading it at the call site establishes that dependency, and being
     /// `Hashable` lets SwiftUI diff it.
     let typingStyle: TypedTextStyle
+
+    /// Passed as a value for exactly the reason `typingStyle` above is.
+    ///
+    /// It lives on `settings`, which is only a reference here, and no part of
+    /// `NotebookView`'s body reads this particular property — so flipping the
+    /// switch in Settings registered no dependency, never invalidated this
+    /// view, never re-ran `updateUIViewController`, and the overlay simply
+    /// never appeared. The same trap, one property along.
+    let showsDiagnostics: Bool
+
+    /// Passed as a value for exactly the reason the two above are — and this
+    /// one is what makes every jump in the app arrive at all.
+    ///
+    /// `updateUIViewController` below is where a pending jump is consumed, but
+    /// it is not `body`, so reading `engine.pendingJump` there registers no
+    /// dependency on it. Asking the engine to jump therefore invalidated
+    /// nothing, and the request sat in `pendingJump` until something else
+    /// happened to re-run this view — a tab switch, a scroll, a tool change.
+    /// Which is why jumps arriving *with* a navigation always looked fine, and
+    /// the page rail's own arrows, which change nothing else on screen, did
+    /// nothing at all.
+    ///
+    /// Reading it here, in `body`, is what ties the two together.
+    let pendingJump: NotebookJump?
+
     let settings: AppSettings
     let appearance: MemoraAppearance
     let bridge: NotebookHostBridge

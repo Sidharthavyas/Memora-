@@ -47,6 +47,7 @@ struct HomeView: View {
     @State private var lastWritingPage: Int?
     @State private var calendarDraft: CalendarEventDraft?
     @State private var calendarBatch: CalendarBatchDraft?
+    @State private var remindersInFlight: Set<UUID> = []
     /// Which page of open tasks the aside is showing.
     @State private var taskPage = 0
     /// True while the reader's own "summarise now" request is in flight.
@@ -119,7 +120,11 @@ struct HomeView: View {
             CalendarSyncCard(
                 events: pendingEvents,
                 onAdd: { addEvent($0) },
-                onAddAll: { addAll() }
+                onAddAll: { addAll() },
+                onDismiss: { event in
+                    Task { await store.dismissEvent(id: event.id) }
+                    toast.show("Won't suggest that date again")
+                }
             )
             .padding(.top, 34)
         }
@@ -145,7 +150,7 @@ struct HomeView: View {
                     .fill(tokens.ink4)
                     .frame(width: 1, height: 10)
 
-                WeatherStamp(snapshot: snapshot)
+                WeatherStamp(snapshot: snapshot, attribution: weather.attribution)
                     .transition(.opacity)
             }
         }
@@ -434,11 +439,11 @@ struct HomeView: View {
     }
 
     private var upcomingEvents: [NoteEvent] {
-        events.filter { $0.startDate > .now }.prefix(3).map { $0 }
+        events.filter { $0.startDate > .now && !$0.isDismissed }.prefix(3).map { $0 }
     }
 
     private var pendingEvents: [NoteEvent] {
-        events.filter { !$0.isInCalendar && $0.startDate > .now.addingTimeInterval(-86_400) }
+        events.filter { !$0.isInCalendar && !$0.isDismissed && $0.startDate > .now.addingTimeInterval(-86_400) }
     }
 
     private var continueWritingSubtitle: String {
@@ -486,7 +491,12 @@ struct HomeView: View {
     }
 
     private func remind(_ task: NoteTask) {
+        // A second tap while the first save is still in flight would file a
+        // second reminder: the chip only disappears once the first succeeds.
+        guard !task.isInReminders, !remindersInFlight.contains(task.id) else { return }
+        remindersInFlight.insert(task.id)
         Task {
+            defer { remindersInFlight.remove(task.id) }
             let result = await reminderService.add(title: task.text, due: task.dueDate, notes: nil)
             switch result {
             case .success(let identifier):
@@ -629,16 +639,35 @@ extension VerticalAlignment {
 
 // MARK: - Weather stamp
 //
-// One temperature beside the date. Not a forecast, not a card, not tappable —
-// there is nowhere for it to go and nothing more for it to say.
+// One temperature beside the date. Not a forecast and not a card. It is
+// tappable for one reason only: a live WeatherKit reading has to be able to
+// show the Apple Weather mark and its legal link, and the place a reader looks
+// for where a number came from is the number itself.
 
 struct WeatherStamp: View {
 
     let snapshot: WeatherSnapshot
+    let attribution: WeatherAttributionInfo?
 
     @Environment(\.tokens) private var tokens
+    @State private var showsAttribution = false
 
     var body: some View {
+        if let attribution {
+            Button { showsAttribution = true } label: { reading }
+                .buttonStyle(.plain)
+                .accessibilityHint("Shows where the weather comes from")
+                .popover(isPresented: $showsAttribution) {
+                    WeatherAttributionView(attribution: attribution)
+                        .padding(18)
+                        .presentationCompactAdaptation(.popover)
+                }
+        } else {
+            reading
+        }
+    }
+
+    private var reading: some View {
         HStack(spacing: 5) {
             Image(systemName: snapshot.symbolName)
                 // Multicolour keeps a sun yellow and a cloud grey without the
@@ -652,9 +681,51 @@ struct WeatherStamp: View {
                 .tracking(0.4)
                 .foregroundStyle(tokens.ink3)
         }
+        .contentShape(Rectangle())
         // The glyph and the number are one fact, so VoiceOver reads one phrase.
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(snapshot.accessibilityDescription)
+    }
+}
+
+// MARK: - Weather attribution
+//
+// The Apple Weather mark and the "Other data sources" link, as WeatherKit's
+// terms require. Shown from the weather stamp and on the Privacy page.
+
+struct WeatherAttributionView: View {
+
+    let attribution: WeatherAttributionInfo
+
+    @Environment(\.tokens) private var tokens
+    @Environment(\.memoraAppearance) private var appearance
+
+    private var markURL: URL? {
+        appearance.isDark ? attribution.markDarkURL : attribution.markLightURL
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            AsyncImage(url: markURL) { phase in
+                if let image = phase.image {
+                    image.resizable().scaledToFit()
+                } else {
+                    // The mark itself is only an image URL; until it loads, or
+                    // if it cannot, the words stand in for it.
+                    Text("\u{F8FF} Weather")
+                        .font(MemoraFont.callout)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(tokens.ink)
+                }
+            }
+            .frame(height: 16, alignment: .leading)
+            .accessibilityLabel("Apple Weather")
+
+            Link("Other data sources", destination: attribution.legalPageURL)
+                .font(MemoraFont.foot)
+                .foregroundStyle(tokens.ink2)
+                .underline()
+        }
     }
 }
 
@@ -666,6 +737,8 @@ struct CalendarSyncCard: View {
     let events: [NoteEvent]
     let onAdd: (NoteEvent) -> Void
     let onAddAll: () -> Void
+    /// "Not for my calendar": the date leaves Home and is not offered again.
+    var onDismiss: ((NoteEvent) -> Void)? = nil
 
     @Environment(\.tokens) private var tokens
     @Environment(\.memoraAppearance) private var appearance
@@ -720,17 +793,22 @@ struct CalendarSyncCard: View {
                 if !isStacked { Spacer(minLength: 0) }
             }
 
-            Button(events.count > 1 ? "Add all \(events.count)" : "Add", action: onAddAll)
-                .font(MemoraFont.foot)
-                .fontWeight(.medium)
-                .foregroundStyle(.white)
-                .padding(.horizontal, isStacked ? 0 : 16)
-                .padding(.vertical, isStacked ? 11 : 9)
-                .frame(maxWidth: isStacked ? .infinity : nil)
-                .background(
-                    RoundedRectangle(cornerRadius: isStacked ? 14 : 999, style: .continuous)
-                        .fill(tokens.blue)
-                )
+            // Styling inside the label: the whole blue shape is the button.
+            Button(action: onAddAll) {
+                Text(events.count > 1 ? "Add all \(events.count)" : "Add")
+                    .font(MemoraFont.foot)
+                    .fontWeight(.medium)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, isStacked ? 0 : 16)
+                    .padding(.vertical, isStacked ? 11 : 9)
+                    .frame(maxWidth: isStacked ? .infinity : nil)
+                    .background(
+                        RoundedRectangle(cornerRadius: isStacked ? 14 : 999, style: .continuous)
+                            .fill(tokens.blue)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: isStacked ? 14 : 999, style: .continuous))
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -752,13 +830,33 @@ struct CalendarSyncCard: View {
                     .foregroundStyle(tokens.ink3)
             }
             Spacer(minLength: 0)
-            Button("Add") { onAdd(event) }
-                .font(MemoraFont.caption)
-                .fontWeight(.medium)
-                .foregroundStyle(tokens.blue)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 7)
-                .glassCapsule(.g1, interactive: true)
+            // The padding and glass live inside the label so the whole pill
+            // is the button, not just the word.
+            Button { onAdd(event) } label: {
+                Text("Add")
+                    .font(MemoraFont.caption)
+                    .fontWeight(.medium)
+                    .foregroundStyle(tokens.blue)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                    .glassCapsule(.g1, interactive: true)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+
+            if let onDismiss {
+                Button { onDismiss(event) } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(tokens.ink3)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                        .padding(-8)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss \(event.title)")
+                .accessibilityHint("Not for your calendar. It won't be suggested again.")
+            }
         }
         .padding(.vertical, 11)
         .overlay(alignment: .bottom) {
@@ -766,6 +864,6 @@ struct CalendarSyncCard: View {
                 Rectangle().fill(tokens.sep).frame(height: 0.5)
             }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 }

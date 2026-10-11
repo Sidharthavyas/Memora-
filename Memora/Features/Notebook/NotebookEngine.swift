@@ -43,6 +43,14 @@ final class NotebookEngine {
         var typedTextStyle: TypedTextStyle
         var isDirty: Bool = false
         var isLoaded: Bool
+        /// The day this page is filed under, or `nil` while it is still blank
+        /// runway. Set by the first stroke and never moved afterwards.
+        var dayStart: Date?
+
+        /// Whether anything has ever been put on this page.
+        var hasContent: Bool {
+            !drawing.strokes.isEmpty || !typedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
 
         init(
             id: UUID,
@@ -50,7 +58,8 @@ final class NotebookEngine {
             drawing: PKDrawing = PKDrawing(),
             typedText: String = "",
             typedTextStyle: TypedTextStyle = .default,
-            isLoaded: Bool = false
+            isLoaded: Bool = false,
+            dayStart: Date? = nil
         ) {
             self.id = id
             self.index = index
@@ -58,6 +67,7 @@ final class NotebookEngine {
             self.typedText = typedText
             self.typedTextStyle = typedTextStyle
             self.isLoaded = isLoaded
+            self.dayStart = dayStart
         }
     }
 
@@ -93,6 +103,10 @@ final class NotebookEngine {
     /// Margin detections currently on the page, keyed by global Y.
     private(set) var markers: [MarginMarker] = []
 
+    /// Which page the reader is on, and what the page rail should say about
+    /// it. Recomputed whenever the viewport or the page list moves.
+    private(set) var pageContext = NotebookPageContext()
+
     // MARK: - Dependencies
 
     private let documentID: UUID
@@ -116,6 +130,8 @@ final class NotebookEngine {
     /// Recognition waits out a longer pause: the pen lifts many times inside
     /// one sentence, and recognising a half-written word is worse than waiting.
     private let recognitionDebouncer = KeyedDebouncer(seconds: RecognitionTuning.debounceInterval)
+    /// Holds back the "Add as task" offer until writing has settled.
+    private let offerDebouncer = KeyedDebouncer(seconds: RecognitionTuning.actionableOfferDelay)
 
     /// Segments touched since the last save.
     private var dirtySegmentIDs: Set<UUID> = []
@@ -144,6 +160,10 @@ final class NotebookEngine {
     /// as the segment enters the live window — so opening the notebook is
     /// O(segments) metadata, not O(total ink).
     func open() async {
+        // Pages written before dates existed get one, once, from the only
+        // evidence the store kept. See `backfillSegmentDays`.
+        await store.backfillSegmentDays(documentID: documentID)
+
         let descriptors = await store.loadSegmentDescriptors(documentID: documentID)
         if descriptors.isEmpty {
             // A brand new notebook: lay down the initial runway.
@@ -161,12 +181,23 @@ final class NotebookEngine {
                         id: $0.id,
                         index: $0.index,
                         typedText: $0.typedText,
-                        typedTextStyle: $0.typedTextStyle
+                        typedTextStyle: $0.typedTextStyle,
+                        // A segment with nothing stored has nothing to wait
+                        // for. This used to start every page — including the
+                        // blank ones — as "not loaded", and the host locks the
+                        // canvas until a page loads, so the pen did nothing on
+                        // a fresh page until a disk read for data that was
+                        // never there came back. Blank pages are exactly where
+                        // new writing goes, so that was the dead spot the
+                        // reader hit most.
+                        isLoaded: !$0.hasContent,
+                        dayStart: $0.dayStart
                     )
                 }
         }
-        Log.info(Log.notebook, "notebook opened with \(segments.count) segments")
+        Log.info(Log.notebook, "notebook opened with \(segments.count) pages")
         await ensureTrailingRunway()
+        refreshPageContext()
 
         // Notes written before this build could read a line as it was written
         // are caught up in the background. Opening the notebook never waits
@@ -213,13 +244,82 @@ final class NotebookEngine {
             DrawingCodec.decode(data)
         }.value
 
-        // The host keeps an unloaded canvas non-editable, but recheck after
-        // suspension as a final data-safety guard. Never let an older archived
-        // snapshot overwrite a live drawing that became loaded/dirty while I/O
-        // was in flight.
-        guard !segment.isLoaded, !segment.isDirty else { return }
+        // Recheck after suspension: another load may have won the race.
+        //
+        // This deliberately does *not* bail on `isDirty`. A segment can be
+        // dirty without its drawing having changed — typing marks it, and the
+        // keyboard layer is live while the canvas is still locked — and
+        // refusing to finish here left `isLoaded` false forever. The host
+        // gates Pencil input on that flag, so the page stayed silently deaf to
+        // the pen for the rest of the session with nothing on screen to say
+        // why. The drawing itself cannot have changed while unloaded, because
+        // that is precisely when the canvas will not accept a stroke.
+        guard !segment.isLoaded else { return }
         segment.drawing = drawing
         segment.isLoaded = true
+        relocateOverflowInk(from: segment)
+    }
+
+    /// Moves ink that was stored below a page's own bottom edge onto the page
+    /// it visually belongs to.
+    ///
+    /// Before the gutter existed the paper ran continuously across the seam
+    /// between two canvases, and a stroke dragged past the bottom of one page
+    /// stayed in that page's drawing at a Y greater than the page is tall. It
+    /// rendered anyway, because the canvas did not clip, so nobody could tell.
+    /// Now the canvas clips to its own sheet — which is what makes the page
+    /// edge honest — and that ink would simply vanish.
+    ///
+    /// So it is carried across, once, the first time the page is read off
+    /// disk. Only strokes lying *entirely* past the edge move: one that
+    /// straddles it is a letter the reader drew across the old seam, and
+    /// moving it whole would push its top half off the top of the next page
+    /// instead. Those keep their place and lose a few units of tail at the
+    /// paper's edge.
+    ///
+    /// A drag cannot cover a whole page's height — the notebook does not
+    /// scroll while the pen is down — so one page of travel is all this ever
+    /// has to handle.
+    private func relocateOverflowInk(from segment: LiveSegment) {
+        let edge = NotebookGeometry.segmentHeight
+        let overflow = segment.drawing.strokes.filter { $0.renderBounds.minY >= edge }
+        guard !overflow.isEmpty else { return }
+
+        guard let next = segments.first(where: { $0.index == segment.index + 1 }), next.isLoaded else {
+            // The page below has not been read yet. Leave everything exactly
+            // where it is and try again when it has: a half-finished move
+            // would be worse than a late one.
+            return
+        }
+
+        let kept = segment.drawing.strokes.filter { $0.renderBounds.minY < edge }
+        let moved = overflow.map { stroke -> PKStroke in
+            var copy = stroke
+            copy.transform = copy.transform.concatenating(
+                CGAffineTransform(translationX: 0, y: -NotebookGeometry.segmentHeight)
+            )
+            return copy
+        }
+
+        segment.drawing = PKDrawing(strokes: kept)
+        segment.isDirty = true
+        dirtySegmentIDs.insert(segment.id)
+
+        next.drawing = PKDrawing(strokes: next.drawing.strokes + moved)
+        next.isDirty = true
+        dirtySegmentIDs.insert(next.id)
+        // The ink is the source page's writing, so the page it lands on is
+        // part of the same day's entry — not of today, which may be months
+        // later than the afternoon this was written.
+        file(next, under: segment.dayStart ?? DailySummary.startOfDay(for: .now))
+
+        Log.info(
+            Log.notebook,
+            "moved \(moved.count) stroke(s) from page \(segment.index) onto page \(next.index)"
+        )
+        scheduleAutosave()
+        scheduleRecognition(for: segment.id)
+        scheduleRecognition(for: next.id)
     }
 
     /// Flushes everything. Called on scene phase changes and on close.
@@ -284,7 +384,123 @@ final class NotebookEngine {
         let maxScroll = max(0, contentHeight - viewportHeight)
         scrollProgress = maxScroll > 0 ? min(1, max(0, Double(visible.lowerBound / maxScroll))) : 0
 
+        refreshPageContext()
         Task { await ensureTrailingRunway() }
+    }
+
+    // MARK: - Pages
+    //
+    // The rail above the toolbar is the only page control there is, so
+    // everything it needs is derived here rather than in the view: which page
+    // the reader is on, which day it belongs to, how many pages that day has,
+    // and whether there is anywhere to turn in either direction.
+
+    /// The page occupying the most of the viewport.
+    ///
+    /// Not the page under the top edge: when the reader parks a gutter near
+    /// the top of the screen, the page above it fills a sliver and the page
+    /// below fills the screen, and naming the sliver would make the rail
+    /// disagree with what the reader is plainly looking at.
+    var currentPageIndex: Int {
+        let top = visibleRange.lowerBound
+        let bottom = visibleRange.upperBound
+        let first = NotebookGeometry.split(globalY: top).index
+        let last = NotebookGeometry.split(globalY: max(top, bottom - 0.5)).index
+        guard last > first else { return clampPage(first) }
+
+        var best = first
+        var bestOverlap: CGFloat = -1
+        for index in first...last {
+            let pageTop = NotebookGeometry.segmentTop(index: index)
+            let pageBottom = pageTop + NotebookGeometry.segmentHeight
+            let overlap = min(bottom, pageBottom) - max(top, pageTop)
+            if overlap > bestOverlap {
+                bestOverlap = overlap
+                best = index
+            }
+        }
+        return clampPage(best)
+    }
+
+    private func clampPage(_ index: Int) -> Int {
+        min(max(0, index), max(0, segments.count - 1))
+    }
+
+    /// Recomputes what the page rail shows. Cheap, and idempotent — it assigns
+    /// only when something actually changed, so it can be called from the
+    /// scroll path without making SwiftUI re-render on every frame.
+    func refreshPageContext() {
+        let index = currentPageIndex
+        guard let page = segments.first(where: { $0.index == index }) else { return }
+
+        // An undated page is blank runway, and the only thing anyone can do
+        // with it is write on it now — which would file it under today. So the
+        // rail says today, and it will still say today once the pen lands.
+        let today = DailySummary.startOfDay(for: .now)
+        let day = page.dayStart ?? today
+
+        let sameDay = segments
+            .filter { ($0.dayStart ?? today) == day && ($0.dayStart != nil || $0.index == index) }
+            .sorted { $0.index < $1.index }
+        let positionInDay = (sameDay.firstIndex { $0.index == index } ?? 0) + 1
+
+        // The last page with anything on it. Everything past it is runway, and
+        // turning forward from there is "a new page" rather than "the next
+        // page" — which is the difference between the › and the + in the rail.
+        let lastWritten = segments.filter(\.hasContent).map(\.index).max()
+        let hasNextWritten = (lastWritten ?? -1) > index
+
+        let context = NotebookPageContext(
+            pageIndex: index,
+            pageCount: segments.count,
+            day: day,
+            isDated: page.dayStart != nil,
+            pageInDay: positionInDay,
+            pagesInDay: max(sameDay.count, positionInDay),
+            hasPrevious: index > 0,
+            hasNextWrittenPage: hasNextWritten
+        )
+        if context != pageContext { pageContext = context }
+    }
+
+    /// Turns to a page by index, framing its top edge.
+    func goToPage(_ index: Int, animated: Bool = true) {
+        let target = clampPage(index)
+        pendingJump = NotebookJump(
+            globalY: NotebookGeometry.segmentTop(index: target),
+            height: 0,
+            animated: animated,
+            shouldFocus: false,
+            isScrub: true
+        )
+    }
+
+    func goToPreviousPage() {
+        goToPage(currentPageIndex - 1)
+    }
+
+    /// Turns forward. If there is no page ahead yet the notebook grows one
+    /// first, so the control is never dead and the reader never has to think
+    /// about where the paper comes from.
+    func goToNextPage() {
+        let target = currentPageIndex + 1
+        guard target >= segments.count else {
+            goToPage(target)
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            if target >= self.segments.count { _ = await self.extendNotebook() }
+            // Ask whether the page exists now, rather than whether *this* call
+            // is the one that made it. Scrolling to the end of the notebook
+            // already asks for runway, so the reader reaching the last page
+            // and then tapping + is two requests for the same two pages: the
+            // second finds them already there, appends nothing, and used to
+            // conclude it had nowhere to go. The control did nothing, exactly
+            // when it was most obviously the thing to press.
+            guard target < self.segments.count else { return }
+            self.goToPage(target)
+        }
     }
 
     /// Guarantees at least one full segment of blank paper below the deepest
@@ -309,7 +525,8 @@ final class NotebookEngine {
         let new = created.map { LiveSegment(id: $0.id, index: $0.index, isLoaded: true) }
         segments.append(contentsOf: new)
         segments.sort { $0.index < $1.index }
-        Log.debug(Log.notebook, "notebook extended to \(segments.count) segments (\(Int(contentHeight)) units)")
+        refreshPageContext()
+        Log.debug(Log.notebook, "notebook extended to \(segments.count) pages (\(Int(contentHeight)) units)")
         return new.count
     }
 
@@ -320,7 +537,11 @@ final class NotebookEngine {
         // Only cancel recognition for the segment the user resumed writing in.
         // A pending OCR pass in another segment must not be lost just because
         // the Pencil crossed a segment boundary.
-        Task { await recognitionDebouncer.cancel(key: segmentID) }
+        Task {
+            await recognitionDebouncer.cancel(key: segmentID)
+            // Writing again: whatever was about to be offered is not finished.
+            await offerDebouncer.cancel(key: segmentID)
+        }
     }
 
     /// Captures the live PencilKit drawing on every canvas change without
@@ -333,7 +554,34 @@ final class NotebookEngine {
         segment.isDirty = true
         segment.isLoaded = true
         dirtySegmentIDs.insert(segmentID)
+        fileUnderToday(segment)
         scheduleAutosave()
+        // Undo, redo and anything else that changes the ink without a pen
+        // stroke ending must be read again too — otherwise the note keeps
+        // the text of strokes that are no longer on the page. Debounced per
+        // segment, so a burst of undos costs one reading.
+        if !isWriting { scheduleRecognition(for: segmentID) }
+    }
+
+    /// Files a page under today, the first time anything lands on it.
+    ///
+    /// The check is `dayStart == nil`, not "is today different": a page keeps
+    /// the day it was started forever. Writing the last line of Tuesday's page
+    /// at half past midnight on Wednesday leaves it Tuesday's page, which is
+    /// what the reader believes and what the page rail has been saying all
+    /// along. Re-filing it under the current date would move it in the book
+    /// while the pen was still on it.
+    private func fileUnderToday(_ segment: LiveSegment) {
+        file(segment, under: DailySummary.startOfDay(for: .now))
+    }
+
+    private func file(_ segment: LiveSegment, under day: Date) {
+        guard segment.dayStart == nil, segment.hasContent else { return }
+        segment.dayStart = day
+        refreshPageContext()
+        Task { [store] in
+            await store.recordSegmentDay(segmentID: segment.id, dayStart: day)
+        }
     }
 
     /// The pen lifted. This is the only place the notebook reacts to ink, and
@@ -354,6 +602,7 @@ final class NotebookEngine {
         segment.isDirty = true
         segment.isLoaded = true
         dirtySegmentIDs.insert(segmentID)
+        fileUnderToday(segment)
 
         // Where the user's most recent interaction actually ended, in this
         // segment's canonical coordinates. The whole drawing's bottom is only
@@ -388,6 +637,7 @@ final class NotebookEngine {
         segment.typedTextStyle = style
         segment.isDirty = true
         dirtySegmentIDs.insert(segmentID)
+        fileUnderToday(segment)
 
         // Typing is still writing: Continue Writing should return to it even
         // when the page contains no Pencil strokes. The stable segment anchor
@@ -442,8 +692,29 @@ final class NotebookEngine {
         var payloads: [NotebookStore.SegmentWrite] = []
         for id in ids {
             guard let segment = segment(withID: id) else { continue }
-            let drawing = segment.drawing
             let typed = segment.typedText
+            let hasTyping = !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+            // A segment can be dirty before its ink has arrived: the keyboard
+            // layer is live while the canvas is still locked, so typing marks
+            // the segment long before `loadInk` lands. Its `drawing` is the
+            // empty stand-in, and encoding that would write nothing over the
+            // page of handwriting already on disk — the only copy of it.
+            guard segment.isLoaded else {
+                payloads.append(
+                    NotebookStore.SegmentWrite(
+                        id: id,
+                        drawingData: nil,
+                        typedText: typed,
+                        typedTextStyle: segment.typedTextStyle,
+                        hasContent: hasTyping,
+                        writesDrawing: false
+                    )
+                )
+                continue
+            }
+
+            let drawing = segment.drawing
             let data = await Task.detached(priority: .utility) {
                 DrawingCodec.encode(drawing)
             }.value
@@ -453,7 +724,7 @@ final class NotebookEngine {
                     drawingData: data,
                     typedText: typed,
                     typedTextStyle: segment.typedTextStyle,
-                    hasContent: data != nil || !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    hasContent: data != nil || hasTyping
                 )
             )
         }
@@ -549,7 +820,8 @@ final class NotebookEngine {
         // in local search forever. For non-empty drawings, disabling
         // recognition leaves the last derived text untouched.
         if drawing.strokes.isEmpty {
-            let removedHandwritingTasks = await store.reconcileNotes(
+            guard !Task.isCancelled, segment.drawing == drawing else { return }
+        let removedHandwritingTasks = await store.reconcileNotes(
                 documentID: documentID,
                 segmentID: segmentID,
                 sourceKind: .handwriting,
@@ -585,6 +857,9 @@ final class NotebookEngine {
         // above it was about is what keeps the reference intact.
         var carriedAnchor: NoteItemExtractor.Anchor?
         var previousRegionBottom: CGFloat?
+        // The reader's own names and terms, read once per pass.
+        let vocabulary = await store.recognitionVocabulary()
+        var pendingOffers: [(UUID, NotebookLocation)] = []
 
         for region in regions {
             guard !Task.isCancelled else { return }
@@ -614,12 +889,17 @@ final class NotebookEngine {
                 rect: region.bounds,
                 context: HandwritingRecognitionContext(
                     region: region.bounds,
-                    pageIndex: segment.index + 1
+                    pageIndex: segment.index + 1,
+                    vocabulary: vocabulary
                 )
             )
             let text = reading.text
 
-            guard !Task.isCancelled else { return }
+            // A reading of ink that is no longer on the page must never be
+            // saved over a newer one. Vision cannot be interrupted, so new
+            // strokes, an erase or an undo can land while it works; the pass
+            // that change scheduled will read the current ink instead.
+            guard !Task.isCancelled, segment.drawing == drawing else { return }
 
             // 3. Attach the text to the note that owns this place on the page,
             //    creating the note if this is new writing. Source kind keeps
@@ -661,18 +941,19 @@ final class NotebookEngine {
                 if !text.isEmpty { await intelligence.enqueue(noteID: noteID) }
 
                 // 6. Writing that read cleanly and yielded nothing still gets
-                //    a door. The store decides whether one is warranted — it
-                //    is the only thing that can see whether step 4 or an
-                //    earlier backend reply already left a task here — and it
-                //    keeps at most one open in the notebook at a time.
+                //    a door — but not yet. Offering it after every short pause
+                //    put the chip up four or five times while a page was
+                //    still being written; it is collected here and offered
+                //    once the pen has been still for a few seconds.
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    await store.markNoteActionable(noteID: noteID, location: location)
+                    pendingOffers.append((noteID, location))
                 }
             } else {
                 carriedAnchor = nil
             }
         }
 
+        guard !Task.isCancelled, segment.drawing == drawing else { return }
         let removedHandwritingTasks = await store.reconcileNotes(
             documentID: documentID,
             segmentID: segmentID,
@@ -681,6 +962,74 @@ final class NotebookEngine {
         )
         cancelNotifications(for: removedHandwritingTasks)
         await refreshMarkers()
+        scheduleActionableOffers(pendingOffers, in: segmentID, readingOf: drawing)
+    }
+
+    /// Offers "Add as task" once the writing has settled, and only if the
+    /// page still holds the ink that was read. The store decides whether an
+    /// offer is warranted and keeps at most one open in the notebook.
+    private func scheduleActionableOffers(
+        _ offers: [(UUID, NotebookLocation)],
+        in segmentID: UUID,
+        readingOf drawing: PKDrawing
+    ) {
+        guard !offers.isEmpty else { return }
+        Task { [weak self] in
+            await self?.offerDebouncer.schedule(key: segmentID) { [weak self] in
+                await self?.offerIfStillCurrent(offers, in: segmentID, readingOf: drawing)
+            }
+        }
+    }
+
+    private func offerIfStillCurrent(
+        _ offers: [(UUID, NotebookLocation)],
+        in segmentID: UUID,
+        readingOf drawing: PKDrawing
+    ) async {
+        guard !isWriting, let segment = segment(withID: segmentID), segment.drawing == drawing else { return }
+        for (noteID, location) in offers {
+            await store.markNoteActionable(noteID: noteID, location: location)
+        }
+        await refreshMarkers()
+    }
+
+    /// Swiping a margin chip away. Nothing the reader wrote is lost: the
+    /// writing goes into Today's Tasks (dated, if the chip was a date) and
+    /// the chip is gone. Returns what to tell the reader.
+    func swipeAway(_ marker: MarginMarker) async -> String {
+        guard let noteID = marker.noteID else {
+            await resolveMarker(marker.id)
+            return "Hidden"
+        }
+        switch marker.kind {
+        case .unrecognised:
+            await resolveMarker(marker.id)
+            return "Hidden"
+        case .event, .meeting:
+            let schedule = await store.eventSchedule(id: marker.relatedEventID)
+            _ = await store.addTaskFromDetection(
+                noteID: noteID, text: marker.title,
+                dueDate: schedule?.start, dueHasTime: schedule.map { !$0.isAllDay } ?? false
+            )
+            await resolveMarker(marker.id)
+            return "Added to Tasks"
+        case .task, .reminder:
+            if marker.relatedTaskID == nil {
+                _ = await store.addTaskFromDetection(noteID: noteID, text: marker.title)
+            }
+            await resolveMarker(marker.id)
+            return "Kept in Tasks"
+        case .manual:
+            // "Add as task": the writing becomes a task, as tapping
+            // "Keep as a task" in its sheet would do.
+            _ = await store.addTaskFromDetection(noteID: noteID, text: marker.title)
+            await resolveMarker(marker.id)
+            return "Added to Tasks"
+        default:
+            // People, projects, important points: nothing to do, just hide it.
+            await resolveMarker(marker.id)
+            return "Hidden"
+        }
     }
 
     /// Whether an unreadable region was probably *writing*.
@@ -913,6 +1262,31 @@ struct NotebookJump: Equatable {
     let shouldFocus: Bool
     /// Scrubs come from the scrollbar and are positioned exactly, not framed.
     var isScrub: Bool = false
+}
+
+/// What the page rail knows about where the reader currently is.
+struct NotebookPageContext: Equatable {
+    /// Zero-based page index in the whole book.
+    var pageIndex: Int = 0
+    /// How many pages the book currently has, runway included.
+    var pageCount: Int = 1
+    /// The day this page is filed under. For blank runway this is today,
+    /// because writing here is what would file it.
+    var day: Date = DailySummary.startOfDay(for: .now)
+    /// False while the page is still blank runway.
+    var isDated: Bool = false
+    /// Position of this page within its day, 1-based.
+    var pageInDay: Int = 1
+    /// How many pages that day has.
+    var pagesInDay: Int = 1
+    var hasPrevious: Bool = false
+    /// Whether there is a page ahead that somebody has already written on.
+    /// When there isn't, turning forward means starting a new page, and the
+    /// rail says so with a + instead of a ›.
+    var hasNextWrittenPage: Bool = false
+
+    /// Whether the reader is sitting on a page nobody has started yet.
+    var isOnNewPage: Bool { !isDated }
 }
 
 /// A margin glyph, resolved to a position on the current page.

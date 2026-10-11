@@ -38,6 +38,16 @@
                ReferencedContainer = "container:Memora.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "A1000202"
+               BuildableName = "MemoraUITests.xctest"
+               BlueprintName = "MemoraUITests"
+               ReferencedContainer = "container:Memora.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction

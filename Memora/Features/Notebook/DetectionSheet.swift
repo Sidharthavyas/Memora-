@@ -66,7 +66,14 @@ struct DetectionSheet: View {
             }
 
             action(dismissTitle) {
-                Task { await engine.resolveMarker(marker.id) }
+                Task {
+                    // "Not an event" means not anywhere: Home and the Calendar
+                    // tab stop offering it too, not just this margin chip.
+                    if let eventID = marker.relatedEventID, marker.kind == .event || marker.kind == .meeting {
+                        await store.dismissEvent(id: eventID)
+                    }
+                    await engine.resolveMarker(marker.id)
+                }
                 dismiss()
             }
         }

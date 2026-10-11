@@ -29,6 +29,8 @@ actor NotebookStore {
         let typedText: String
         let typedTextStyle: TypedTextStyle
         let hasContent: Bool
+        /// Start of the day this page belongs to, or `nil` for blank runway.
+        var dayStart: Date? = nil
     }
 
     struct SegmentWrite: Sendable {
@@ -38,18 +40,30 @@ actor NotebookStore {
         let typedTextStyle: TypedTextStyle
         let hasContent: Bool
 
+        /// Whether this write carries an authoritative drawing.
+        ///
+        /// It does not when the segment's ink has not been read off disk yet.
+        /// A live segment starts with an empty placeholder `PKDrawing` and
+        /// fills in when the archived one arrives; anything that saves in
+        /// between is holding a blank, and `nil` here means "leave the stored
+        /// ink alone" rather than "this page is empty". The difference is a
+        /// page of handwriting.
+        let writesDrawing: Bool
+
         init(
             id: UUID,
             drawingData: Data?,
             typedText: String,
             typedTextStyle: TypedTextStyle = .default,
-            hasContent: Bool
+            hasContent: Bool,
+            writesDrawing: Bool = true
         ) {
             self.id = id
             self.drawingData = drawingData
             self.typedText = typedText
             self.typedTextStyle = typedTextStyle
             self.hasContent = hasContent
+            self.writesDrawing = writesDrawing
         }
     }
 
@@ -179,9 +193,48 @@ actor NotebookStore {
                 index: $0.index,
                 typedText: $0.typedText,
                 typedTextStyle: $0.typedTextStyle,
-                hasContent: $0.hasContent
+                hasContent: $0.hasContent,
+                dayStart: $0.dayStart
             )
         }
+    }
+
+    /// Files a page under a day. Called the first time a page takes ink.
+    ///
+    /// Deliberately refuses to move a page that already has a day. The date on
+    /// a page is the day it was started, and a page the reader comes back to
+    /// next week is still the page they started on Tuesday.
+    @discardableResult
+    func recordSegmentDay(segmentID: UUID, dayStart: Date) -> Bool {
+        let descriptor = FetchDescriptor<NotebookSegment>(
+            predicate: #Predicate { $0.id == segmentID }
+        )
+        guard let segment = try? modelContext.fetch(descriptor).first,
+              segment.dayStart == nil else { return false }
+        segment.dayStart = dayStart
+        save("date page \(segment.index)")
+        return true
+    }
+
+    /// Gives every page written before this build a day, so a notebook that
+    /// existed before pages had dates still reads as a dated book rather than
+    /// as one undated block followed by today.
+    ///
+    /// `updatedAt` is the only evidence available — the store never recorded
+    /// when a page was *started* — so a page that was revisited is filed under
+    /// the last day it was touched. That is a guess, and it is made exactly
+    /// once: every page written from here on is dated by its first stroke.
+    @discardableResult
+    func backfillSegmentDays(documentID: UUID, timeZone: TimeZone = .current) -> Int {
+        guard let document = document(documentID) else { return 0 }
+        var dated = 0
+        for segment in document.orderedSegments
+        where segment.dayStart == nil && (segment.hasContent || !segment.typedText.isEmpty) {
+            segment.dayStart = DailySummary.startOfDay(for: segment.updatedAt, timeZone: timeZone)
+            dated += 1
+        }
+        if dated > 0 { save("backfill \(dated) page date(s)") }
+        return dated
     }
 
     /// Appends `count` segments starting at `startingAt`.
@@ -269,10 +322,17 @@ actor NotebookStore {
                 Log.error(Log.store, "missing notebook segment while saving \(Log.tag(id))")
                 continue
             }
-            segment.drawingData = write.drawingData
+            if write.writesDrawing {
+                segment.drawingData = write.drawingData
+                segment.hasContent = write.hasContent
+            } else {
+                // No authoritative drawing in hand. Save the typed text and
+                // keep whatever ink is already on disk — the caller has a
+                // blank placeholder, not an empty page.
+                segment.hasContent = write.hasContent || segment.drawingData != nil
+            }
             segment.typedText = write.typedText
             segment.typedTextStyle = write.typedTextStyle
-            segment.hasContent = write.hasContent
             segment.updatedAt = .now
             segment.document?.updatedAt = .now
             writtenCount += 1
@@ -802,7 +862,7 @@ actor NotebookStore {
         }
 
         for event in note.events ?? [] {
-            guard !incomingEventIDs.contains(event.id), !event.isInCalendar else { continue }
+            guard !incomingEventIDs.contains(event.id), !event.isInCalendar, !event.isDismissed else { continue }
             deleteDetections(relatedEventID: event.id)
             modelContext.delete(event)
         }
@@ -819,7 +879,7 @@ actor NotebookStore {
                     relatedTaskID: task.id
                 )
             }
-            for event in (note.events ?? []) where !event.isInCalendar {
+            for event in (note.events ?? []) where !event.isInCalendar && !event.isDismissed {
                 addDetectionIfNeeded(
                     kind: .event,
                     title: event.title,
@@ -1105,6 +1165,57 @@ actor NotebookStore {
         save("mark Daily Summary generating")
     }
 
+    /// Names and terms the reader uses, for the recogniser's `customWords`.
+    ///
+    /// Only from clean sources: people and projects the Daily Summary named,
+    /// and words the reader *typed*. Never from handwriting readings — those
+    /// contain misreads ("Praduction"), and feeding them back would teach the
+    /// recogniser its own mistakes. Most frequent first, capped.
+    func recognitionVocabulary(limit: Int = 200) -> [String] {
+        var counts: [String: Int] = [:]
+        func add(_ word: String) {
+            let trimmed = word.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+            guard trimmed.count >= 2, trimmed.count <= 40 else { return }
+            counts[trimmed, default: 0] += 1
+        }
+        let notes = (try? modelContext.fetch(FetchDescriptor<Note>())) ?? []
+        for note in notes {
+            note.people.forEach(add)
+            note.projects.forEach(add)
+            if note.sourceKind == .typed {
+                note.recognisedText
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" })
+                    .map(String.init)
+                    .filter { ($0.first?.isUppercase ?? false) && $0.count >= 3 }
+                    .forEach(add)
+            }
+        }
+        let summaries = (try? modelContext.fetch(FetchDescriptor<DailySummary>())) ?? []
+        for summary in summaries {
+            summary.people.forEach(add)
+            summary.projects.forEach(add)
+        }
+        return counts
+            .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+            .prefix(limit)
+            .map(\.key)
+    }
+
+    /// A request that was cancelled or interrupted is not a failure: nothing
+    /// went wrong with the summary, the work simply stopped. The day goes back
+    /// to waiting for one, with no failure back-off and no banner.
+    func markDailySummaryInterrupted(_ request: DailySummaryRequest) {
+        let key = request.date
+        let descriptor = FetchDescriptor<DailySummary>(
+            predicate: #Predicate { $0.dateKey == key }
+        )
+        guard let record = try? modelContext.fetch(descriptor).first,
+              record.state == .generating else { return }
+        record.state = record.generatedAt == nil ? .pending : .stale
+        record.isStale = true
+        save("mark Daily Summary interrupted")
+    }
+
     func markDailySummaryFailed(_ request: DailySummaryRequest) {
         let key = request.date
         let descriptor = FetchDescriptor<DailySummary>(
@@ -1195,6 +1306,9 @@ actor NotebookStore {
 
         var incomingTaskKeys = Set<String>()
         for task in result.tasks {
+            // Never an action the reader did not write. A paraphrase shares
+            // words with the writing; an invention does not.
+            guard Self.isGrounded(task.text, in: dayNotes) else { continue }
             guard let note = Self.attribute(
                 task.text,
                 declared: task.sourceNoteID,
@@ -1264,6 +1378,7 @@ actor NotebookStore {
 
         var incomingEventKeys = Set<String>()
         for event in result.events {
+            guard Self.isGrounded(event.title, in: dayNotes) else { continue }
             guard let note = Self.attribute(
                 event.title,
                 declared: event.sourceNoteID,
@@ -1339,7 +1454,8 @@ actor NotebookStore {
                 let key = "\(sourceID.uuidString):\(event.title.lowercased()):\(minute)"
                 guard !incomingEventKeys.contains(key),
                       !event.isLocallyExtracted,
-                      !event.isInCalendar else { continue }
+                      !event.isInCalendar,
+                      !event.isDismissed else { continue }
                 deleteDetections(relatedEventID: event.id)
                 modelContext.delete(event)
             }
@@ -1476,7 +1592,7 @@ actor NotebookStore {
 
         for event in note.events ?? [] {
             guard !keptEventIDs.contains(event.id) else { continue }
-            guard event.isLocallyExtracted, !event.isInCalendar else { continue }
+            guard event.isLocallyExtracted, !event.isInCalendar, !event.isDismissed else { continue }
             deleteDetections(relatedEventID: event.id)
             modelContext.delete(event)
         }
@@ -1563,6 +1679,33 @@ actor NotebookStore {
         // Nothing in the day's writing resembles it. Rather than lose it, it
         // goes to the note the reader wrote first — every item stays reachable.
         return best?.note ?? dayNotes[0]
+    }
+
+    /// Words that say nothing about *what* an item is, so they cannot make
+    /// an invented item look like the reader's.
+    private static let groundingStopWords: Set<String> = [
+        "the", "and", "for", "with", "about", "from", "into", "this", "that",
+        "then", "than", "them", "they", "your", "you", "our", "are", "was",
+        "were", "will", "have", "has", "had", "not", "but", "all", "any",
+        "can", "get", "got", "let", "make", "need", "needs", "should", "must",
+        "today", "tomorrow", "tonight", "week", "next", "before", "after",
+        "call", "send", "meet", "meeting", "task", "todo", "remind", "reminder"
+    ]
+
+    /// True when an item the summary proposes shares at least one meaningful
+    /// word with what the reader actually wrote that day.
+    ///
+    /// The model is told not to invent actions and usually does not; this is
+    /// the check that does not depend on it obeying. Paraphrases pass ("Go
+    /// through the supplier invoices" for "spoke to the auditors about the
+    /// supplier invoices"); an invention does not ("Book flights to Paris").
+    static func isGrounded(_ text: String, in dayNotes: [Note]) -> Bool {
+        let wanted = matchableWords(text).subtracting(groundingStopWords)
+        guard !wanted.isEmpty else { return false }
+        let written = dayNotes.reduce(into: Set<String>()) {
+            $0.formUnion(matchableWords($1.recognisedText).subtracting(groundingStopWords))
+        }
+        return !wanted.isDisjoint(with: written)
     }
 
     /// Words long enough to mean something when matching an item to a note.
@@ -1748,17 +1891,30 @@ actor NotebookStore {
         save("offer manual action")
     }
 
-    /// The first written line, verbatim.
+    /// The first thing the reader wrote, verbatim — however many ruled lines
+    /// their hand took to write it.
+    ///
+    /// The first *ruled* line is almost never the answer. Handwriting wraps,
+    /// and it wraps most on exactly the notes this offer exists for: "meet
+    /// with / uwais on 5 / pm, tomorrow" reaches here as four lines, and
+    /// taking the first of them offered the reader a task called "meet with"
+    /// and quietly dropped who, when and what time. The reader then has to
+    /// retype the thing they had already written by hand, which is the one
+    /// outcome this whole feature exists to prevent.
+    ///
+    /// So it is the first line in `NoteItemExtractor`'s sense — one thought,
+    /// however it fell on the paper. Using the extractor's own grouping is
+    /// also what keeps the offer honest: this is the door that opens when
+    /// extraction declines, and it should hand back the same words extraction
+    /// was looking at when it did.
     ///
     /// Deliberately not `clipTitle`, which is for display and ends in an
     /// ellipsis. This string is the reader's own words on their way to being
     /// a task they can edit, and an ellipsis pasted into a Reminders title is
     /// Memora putting words in their mouth.
     static func openingLine(of text: String) -> String {
-        let line = text
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .first
-            .map(String.init)?
+        let line = NoteItemExtractor.logicalLines(in: text)
+            .first?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             ?? ""
         return String(line.prefix(180))
@@ -1910,6 +2066,28 @@ actor NotebookStore {
         modelContext.delete(note)
         save("delete note \(Log.tag(id))")
         return taskIDs
+    }
+
+    /// The reader dismissed a suggested date. It stays recorded — so the same
+    /// line read again matches it instead of offering it afresh — but it is
+    /// never offered on Home, in the Calendar tab or in the margin again.
+    func dismissEvent(id: UUID) {
+        let descriptor = FetchDescriptor<NoteEvent>(predicate: #Predicate { $0.id == id })
+        guard let event = try? modelContext.fetch(descriptor).first, !event.isInCalendar else { return }
+        event.isDismissed = true
+        let detections = (try? modelContext.fetch(FetchDescriptor<MarginDetection>())) ?? []
+        for detection in detections where detection.relatedEventID == id {
+            detection.isResolved = true
+        }
+        save("dismiss suggested date")
+    }
+
+    /// When a detected event starts, for turning its chip into a dated task.
+    func eventSchedule(id: UUID?) -> (start: Date, isAllDay: Bool)? {
+        guard let id else { return nil }
+        let descriptor = FetchDescriptor<NoteEvent>(predicate: #Predicate { $0.id == id })
+        guard let event = try? modelContext.fetch(descriptor).first else { return nil }
+        return (event.startDate, event.isAllDay)
     }
 
     func resolveDetection(id: UUID) {

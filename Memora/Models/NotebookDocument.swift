@@ -157,6 +157,21 @@ final class NotebookSegment {
     /// recognition, thumbnails and AI for the empty runway ahead of the user.
     var hasContent: Bool = false
 
+    /// The day this page belongs to, as a start-of-day instant — or `nil` for
+    /// a page nobody has written on yet.
+    ///
+    /// A page is dated the moment it first takes ink, never before. That one
+    /// rule is what keeps the notebook honest: the blank runway ahead of the
+    /// user carries no date, so a week away from the app does not leave seven
+    /// empty dated pages to scroll past, and the book skips straight from the
+    /// last day someone wrote to the next one.
+    ///
+    /// It is also why the date never moves. A page belongs to the day its
+    /// first stroke landed; writing more on it at one in the morning does not
+    /// re-file it under tomorrow, and the notebook does not reshuffle itself
+    /// under a pen that is still moving.
+    var dayStart: Date?
+
     var document: NotebookDocument?
 
     init(
@@ -167,6 +182,7 @@ final class NotebookSegment {
         typedTextStyle: TypedTextStyle = .default,
         updatedAt: Date = .now,
         hasContent: Bool = false,
+        dayStart: Date? = nil,
         document: NotebookDocument? = nil
     ) {
         self.id = id
@@ -180,6 +196,7 @@ final class NotebookSegment {
         self.typedUnderline = typedTextStyle.underline
         self.updatedAt = updatedAt
         self.hasContent = hasContent
+        self.dayStart = dayStart
         self.document = document
     }
 }

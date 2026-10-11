@@ -67,6 +67,9 @@ struct HTTPAIClient: AIClient {
                 throw AIError.offline
             case .timedOut:
                 throw AIError.timedOut
+            case .cancelled:
+                // The app stopped the request; the service did nothing wrong.
+                throw AIError.cancelled
             default:
                 throw AIError.backendUnavailable
             }

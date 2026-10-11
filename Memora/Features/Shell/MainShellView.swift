@@ -119,6 +119,8 @@ extension View {
                     CalendarScreen()
                 case .privacy:
                     PrivacyView()
+                case .iCloud:
+                    ICloudView()
                 case .export:
                     ExportView()
                 case .pencilSqueeze:
@@ -178,6 +180,10 @@ struct GlassSidebar: View {
         .offset(x: isHidden ? -92 : 0)
         .opacity(isHidden ? 0 : 1)
         .animation(MemoraMotion.spring(appearance), value: isHidden)
+        // `.contain` makes the bar a named group around its buttons. Without
+        // it the label was inherited by every button, and VoiceOver read all
+        // six tabs as "Main navigation".
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("Main navigation")
     }
 
@@ -199,6 +205,7 @@ struct GlassSidebar: View {
         }
         .buttonStyle(ToolButtonStyle())
         .accessibilityLabel(tab.title)
+        .accessibilityIdentifier("tab.\(tab.rawValue)")
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .help(tab.title)
     }
@@ -234,6 +241,10 @@ struct GlassTabBar: View {
         .offset(y: isHidden ? 110 : 0)
         .opacity(isHidden ? 0 : 1)
         .animation(MemoraMotion.spring(appearance), value: isHidden)
+        // `.contain` makes the bar a named group around its buttons. Without
+        // it the label was inherited by every button, and VoiceOver read all
+        // six tabs as "Main navigation".
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("Main navigation")
     }
 
@@ -254,6 +265,7 @@ struct GlassTabBar: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(tab.title)
+        .accessibilityIdentifier("tab.\(tab.rawValue)")
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 }
@@ -277,6 +289,9 @@ struct AIStatusBanner: View {
             Spacer(minLength: 4)
             Button { onDismiss() } label: {
                 Glyph(.clear, size: 16).foregroundStyle(tokens.ink3)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                    .padding(-14)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss")

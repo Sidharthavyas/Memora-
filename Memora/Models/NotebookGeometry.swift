@@ -17,16 +17,28 @@
 //  recorded on an 11-inch iPad in landscape resolves to exactly the same ink
 //  on an iPhone in portrait.
 //
-//  Why segments
-//  ------------
+//  Why pages
+//  ---------
 //  Infinity is *not* implemented as one enormous canvas. The notebook is an
-//  ordered list of fixed-height segments, each owning its own PKDrawing.
-//  Segments are appended as the user approaches the end. Only the segments
-//  near the viewport are live PencilKit canvases; the rest are cheap static
-//  images or nothing at all.
+//  ordered list of fixed-height pages, each owning its own PKDrawing. Pages
+//  are appended as the user approaches the end. Only the pages near the
+//  viewport are live PencilKit canvases; the rest are archived ink on disk.
 //
-//  Segment height is an exact multiple of the ruled-line height so the rules
-//  stay continuous across seams and the notebook never looks segmented.
+//  Those boundaries used to be hidden. The paper was one continuous ruled
+//  surface and the canvases were butted edge to edge underneath it, so every
+//  2304 units there was a line the reader could not see, could not write
+//  across coherently — a stroke that crossed it was stored in the page above,
+//  past that page's own height — and which the note segmenter treated as the
+//  end of a note. Writing one paragraph over a seam produced two.
+//
+//  So the seam is now a `pageGutter`: real empty desk between two sheets of
+//  paper. There is nothing to write on there, which is exactly the point — a
+//  boundary you can see is a boundary that needs no explaining, and a page
+//  edge is the most familiar one there is. The canvases clip to their own
+//  paper, so ink stops at the edge of the sheet the way it does in life.
+//
+//  Page height is an exact multiple of the ruled-line height so the ruling
+//  starts at the same place on every page.
 //
 
 import CoreGraphics
@@ -63,7 +75,25 @@ enum NotebookGeometry {
     /// Right writing margin.
     static let writingMarginTrailing: CGFloat = 110
 
-    /// How many segments the document starts with.
+    /// Empty desk between the bottom of one page and the top of the next,
+    /// in notebook units — exactly two ruled lines.
+    ///
+    /// Big enough to read unmistakably as two separate sheets at fit-to-width
+    /// on a phone, small enough that scrolling past it is one flick rather
+    /// than a journey. Nothing is ever drawn here and no canvas covers it, so
+    /// the pen has nothing to write on between pages.
+    ///
+    /// An exact multiple of `ruleHeight`, like the page height itself, so that
+    /// `pageStride` is one too. Anything that lays out ruling against a global
+    /// Y — the PDF and PNG exports do — then stays in phase down the whole
+    /// notebook instead of drifting by half a line every page.
+    static let pageGutter: CGFloat = ruleHeight * 2                      // 128
+
+    /// Distance from one page's top edge to the next page's top edge.
+    /// Every global-Y conversion in the notebook goes through this.
+    static let pageStride: CGFloat = segmentHeight + pageGutter          // 2432
+
+    /// How many pages the document starts with.
     static let initialSegmentCount: Int = 3
 
     /// How many segments to append in one extension step.
@@ -102,20 +132,43 @@ enum NotebookGeometry {
 
     // MARK: - Conversions
 
-    /// Global Y of the top of the segment at `index`, in notebook units.
+    /// Global Y of the top of the page at `index`, in notebook units.
     static func segmentTop(index: Int) -> CGFloat {
-        CGFloat(index) * segmentHeight
+        CGFloat(index) * pageStride
     }
 
-    /// Splits a global notebook Y into (segment index, Y within that segment).
+    /// Global Y of the bottom edge of the page at `index` — where its paper
+    /// ends and the gutter begins.
+    static func segmentBottom(index: Int) -> CGFloat {
+        segmentTop(index: index) + segmentHeight
+    }
+
+    /// Splits a global notebook Y into (page index, Y within that page).
+    ///
+    /// A Y that falls in the gutter *below* a page belongs to that page, with
+    /// its local Y clamped to the bottom edge of the paper. Every caller of
+    /// this is asking "which page is this, and where on it" — and the honest
+    /// answer for a point on the desk is the page it just fell off, not the
+    /// one it has not reached. The clamp also keeps `segmentTop(index:) +
+    /// offsetY` an exact inverse for every offset a `NotebookLocation` can
+    /// legally hold.
     static func split(globalY: CGFloat) -> (index: Int, y: CGFloat) {
         let clamped = max(0, globalY)
-        let index = Int(clamped / segmentHeight)
-        return (index, clamped - CGFloat(index) * segmentHeight)
+        let index = Int(clamped / pageStride)
+        let local = clamped - CGFloat(index) * pageStride
+        return (index, min(local, segmentHeight))
     }
 
-    /// Total content height for a document of `count` segments.
+    /// Total content height for a document of `count` pages. The trailing
+    /// gutter is trimmed: the notebook ends at the last page's bottom edge,
+    /// not at a strip of empty desk below it.
     static func contentHeight(segmentCount: Int) -> CGFloat {
-        CGFloat(max(1, segmentCount)) * segmentHeight
+        CGFloat(max(1, segmentCount)) * pageStride - pageGutter
+    }
+
+    /// The nearest page top to `globalY`, for snapping a page turn.
+    static func nearestPageTop(toGlobalY y: CGFloat, pageCount: Int) -> CGFloat {
+        let raw = Int((max(0, y) / pageStride).rounded())
+        return segmentTop(index: min(max(0, raw), max(0, pageCount - 1)))
     }
 }

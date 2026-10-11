@@ -142,6 +142,11 @@ final class NoteEvent {
     /// Whether the user has confirmed this into Calendar.
     var isInCalendar: Bool = false
 
+    /// The reader said this is not something for their calendar ("Not an
+    /// event", or dismissed on Home). It is never offered again, and
+    /// re-reading the page or a new summary must not bring it back.
+    var isDismissed: Bool = false
+
     /// EventKit identifier, so "Add" is idempotent.
     var calendarEventIdentifier: String?
 

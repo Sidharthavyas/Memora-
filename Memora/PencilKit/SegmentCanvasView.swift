@@ -62,8 +62,23 @@ final class SegmentCanvasView: PKCanvasView {
         showsVerticalScrollIndicator = false
         showsHorizontalScrollIndicator = false
         contentInsetAdjustmentBehavior = .never
-        clipsToBounds = false
-        layer.masksToBounds = false
+        // Ink stops at the edge of the sheet.
+        //
+        // This used to be false, back when the pages were butted edge to edge
+        // under one continuous sheet of paper: a stroke dragged past the
+        // bottom of a page was stored in that page at a Y greater than the
+        // page is tall, and it still *rendered*, so the seam was invisible and
+        // writing across it looked like it worked. It did not — the note
+        // segmenter saw two notes, and the ink belonged to a page it was not
+        // on.
+        //
+        // Now there is bare desk between one page and the next, and clipping
+        // is what makes that mean something: the paper ends where the paper
+        // ends. Ink already stored past an edge is carried onto the page below
+        // when it loads — see `NotebookEngine.relocateOverflowInk(from:)` —
+        // so turning this on loses nothing that was written before it.
+        clipsToBounds = true
+        layer.masksToBounds = true
         delegateProxy.canvas = self
         delegate = delegateProxy
         drawingPolicy = .default

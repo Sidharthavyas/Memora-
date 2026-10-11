@@ -70,7 +70,7 @@ struct AppConfig: Sendable {
                 apiBaseURL: url,
                 logLevel: .debug,
                 showsDebugTools: true,
-                aiRequestTimeout: 75
+                aiRequestTimeout: requestTimeout(for: .development)
             )
         case .staging:
             return AppConfig(
@@ -78,7 +78,7 @@ struct AppConfig: Sendable {
                 apiBaseURL: url,
                 logLevel: .info,
                 showsDebugTools: true,
-                aiRequestTimeout: 60
+                aiRequestTimeout: requestTimeout(for: .staging)
             )
         case .production:
             return AppConfig(
@@ -86,8 +86,20 @@ struct AppConfig: Sendable {
                 apiBaseURL: url,
                 logLevel: .error,
                 showsDebugTools: false,
-                aiRequestTimeout: 20
+                aiRequestTimeout: requestTimeout(for: .production)
             )
+        }
+    }
+
+    /// How long a Daily Summary request may take. Production was 20 s —
+    /// shorter than one Worker model attempt (45 s) and than a real day's
+    /// summary (15–40 s measured) — so the TestFlight/App Store build gave
+    /// up on most summaries. Nothing waits on this: writing never blocks.
+    static func requestTimeout(for kind: AppEnvironmentKind) -> TimeInterval {
+        switch kind {
+        case .development: return 75
+        case .staging: return 75
+        case .production: return 90
         }
     }
 
@@ -124,6 +136,42 @@ struct AppConfig: Sendable {
 
     enum Keys {
         static let baseURLOverride = "memora.debug.apiBaseURL"
+        static let uiTesting = "MemoraUITesting"
+        static let uiTestNote = "MemoraUITestNote"
+    }
+
+    /// Under UI tests only: a line to type onto the first page instead of the
+    /// sample notebook, so a test controls exactly what is read (the sample's
+    /// dates are relative to launch and drift past their times). Typed text
+    /// goes through the same reading, extraction and detection as handwriting,
+    /// minus Vision.
+    @MainActor
+    static var uiTestNote: String? {
+        guard isUITesting,
+              let text = UserDefaults.standard.string(forKey: Keys.uiTestNote),
+              !text.isEmpty else { return nil }
+        return text
+    }
+
+    /// True when the UI test suite launched the app with `-MemoraUITesting YES`.
+    /// Development and staging builds only: a shipped app ignores the flag, so
+    /// nothing a user can do switches the real notebook to a throwaway store.
+    @MainActor
+    static var isUITesting: Bool {
+        current.showsDebugTools && UserDefaults.standard.bool(forKey: Keys.uiTesting)
+    }
+
+    /// Whether this build offers iCloud sync at all — `MemoraCloudSyncAvailable`
+    /// in Config/Base.xcconfig. Off, the reader's own iCloud preference is
+    /// never consulted and the notebook stays on the device.
+    ///
+    /// Anything but an explicit YES reads as off, so a missing or unresolved
+    /// key can never switch sync on by accident.
+    nonisolated static var isCloudSyncAvailable: Bool {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: "MemoraCloudSyncAvailable") as? String else {
+            return false
+        }
+        return ["yes", "true", "1"].contains(value.lowercased())
     }
 }
 
@@ -149,16 +197,21 @@ extension AppConfig {
         apiBaseURL.appendingPathComponent("api/v1/health")
     }
 
-    /// Where Home's weather reading comes from in this build.
+    /// Where Home's weather reading comes from. Every source is real — there
+    /// is no sample reading in any build.
     ///
-    /// WeatherKit needs a capability on a paid Apple Developer account plus the
-    /// `com.apple.developer.weatherkit` entitlement, and returns nothing until
-    /// both are provisioned. Release builds show the real reading or none at
-    /// all; development and staging fall back to sample data so the row can be
-    /// designed and reviewed before that provisioning happens.
+    /// Release builds use WeatherKit alone. Development and staging try
+    /// WeatherKit first and fall back to Open-Meteo, because Debug builds
+    /// (com.memora.notebook.dev) have no WeatherKit capability and the
+    /// Simulator would otherwise never show a temperature.
+    @MainActor
     var weatherProvider: WeatherProvider {
-        showsDebugTools
-            ? DevelopmentWeatherProvider(live: WeatherKitProvider())
-            : WeatherKitProvider()
+        let locator = CurrentLocationProvider()
+        let weatherKit = WeatherKitProvider(locator: locator)
+        guard showsDebugTools else { return weatherKit }
+        return DevelopmentWeatherProvider(
+            primary: weatherKit,
+            fallback: OpenMeteoProvider(locator: locator)
+        )
     }
 }

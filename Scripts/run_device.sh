@@ -19,6 +19,9 @@
 #   Scripts/run_device.sh --release       # Release configuration (Prod backend)
 #   Scripts/run_device.sh --build-only    # stop after building
 #   Scripts/run_device.sh --no-launch     # install but do not launch
+#   Scripts/run_device.sh --personal      # sign with your free personal team
+#                                         # (no WeatherKit/iCloud entitlements;
+#                                         # uses the deployed backend, not this Mac)
 
 set -euo pipefail
 
@@ -29,6 +32,8 @@ CONFIGURATION="Debug"
 DEVICE_HINT=""
 DO_INSTALL=1
 DO_LAUNCH=1
+PERSONAL=0
+PERSONAL_TEAM="${MEMORA_PERSONAL_TEAM_ID:-7L7M7D7VL7}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -37,6 +42,7 @@ while [ $# -gt 0 ]; do
         --staging)    CONFIGURATION="Staging"; shift ;;
         --build-only) DO_INSTALL=0; DO_LAUNCH=0; shift ;;
         --no-launch)  DO_LAUNCH=0; shift ;;
+        --personal)   PERSONAL=1; shift ;;
         -h|--help)    sed -n '3,25p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 64 ;;
     esac
@@ -55,6 +61,11 @@ fail() { printf '\n\033[31merror:\033[0m %s\n' "$1" >&2; exit 1; }
 step "Resolving signing team"
 
 TEAM="${MEMORA_TEAM_ID:-}"
+# A free personal team installs on any device you plug in without touching
+# the client's Apple Developer account. It cannot carry WeatherKit or iCloud,
+# so the build below is signed without entitlements (weather then comes from
+# Open-Meteo, as in every development build).
+[ "$PERSONAL" = 1 ] && TEAM="$PERSONAL_TEAM"
 
 if [ -z "$TEAM" ] && [ -f "$OVERRIDES" ]; then
     TEAM="$(sed -n 's/^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*=[[:space:]]*//p' "$OVERRIDES" | tail -1 | tr -d '[:space:]')"
@@ -170,7 +181,12 @@ fi
 # be pointed at this Mac's address on the current network — which changes with
 # the network. Rewrite it on every run.
 # ---------------------------------------------------------------------------
-if [ "$CONFIGURATION" = "Debug" ]; then
+if [ "$CONFIGURATION" = "Debug" ] && [ "$PERSONAL" = 1 ]; then
+    # Testing on someone's device, away from a dev server: use the deployed
+    # Worker, passed on the command line so LocalOverrides is left alone.
+    BACKEND_SETTING="MemoraAPIBaseURL=https://memora-api.memora-worker.workers.dev"
+    echo "backend: https://memora-api.memora-worker.workers.dev (deployed)"
+elif [ "$CONFIGURATION" = "Debug" ]; then
     step "Pointing the Debug build at this Mac"
 
     LAN_IP=""
@@ -204,6 +220,11 @@ fi
 step "Building Memora ($CONFIGURATION) for the device"
 
 DERIVED="$ROOT/build/device"
+PERSONAL_SETTINGS=()
+if [ "$PERSONAL" = 1 ]; then
+    PERSONAL_SETTINGS=(CODE_SIGN_ENTITLEMENTS= CODE_SIGN_STYLE=Automatic)
+    [ -n "${BACKEND_SETTING:-}" ] && PERSONAL_SETTINGS+=("$BACKEND_SETTING")
+fi
 xcodebuild \
     -project Memora.xcodeproj \
     -scheme Memora \
@@ -212,6 +233,7 @@ xcodebuild \
     -derivedDataPath "$DERIVED" \
     -allowProvisioningUpdates \
     DEVELOPMENT_TEAM="$TEAM" \
+    ${PERSONAL_SETTINGS[@]+"${PERSONAL_SETTINGS[@]}"} \
     build
 
 APP="$(/bin/ls -d "$DERIVED/Build/Products/$CONFIGURATION-iphoneos/Memora.app" 2>/dev/null || true)"

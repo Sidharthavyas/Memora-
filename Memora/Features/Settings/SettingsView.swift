@@ -47,6 +47,18 @@ struct SettingsView: View {
     /// implementation keeps the same visual account row without inventing a
     /// real person's identity.
     private var accountGroup: some View {
+        // The row shows a chevron, so it has to go somewhere. It used to do
+        // nothing at all when tapped.
+        Button { navigator.push(.iCloud) } label: {
+            accountRow
+        }
+        .buttonStyle(.plain)
+        .padding(.bottom, 30)
+        .accessibilityLabel("iCloud notebook sync")
+        .accessibilityHint("Shows where your notebook is stored")
+    }
+
+    private var accountRow: some View {
         SettingsGroup {
             HStack(spacing: 14) {
                 ZStack {
@@ -62,7 +74,7 @@ struct SettingsView: View {
                     Text("iCloud")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(tokens.ink)
-                    Text("Apple Account · notebook sync")
+                    Text(AppConfig.isCloudSyncAvailable ? "Apple Account · notebook sync" : "Notebook saved on this device")
                         .font(MemoraFont.foot)
                         .foregroundStyle(tokens.ink3)
                 }
@@ -72,10 +84,8 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 15)
+            .contentShape(Rectangle())
         }
-        .padding(.bottom, 30)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("iCloud notebook sync")
     }
 
     // MARK: Appearance
@@ -295,20 +305,29 @@ struct SettingsView: View {
         Group {
             GroupTitle("Notebook")
             SettingsGroup {
-                SettingsRow(
-                    icon: .cloud,
-                    label: "iCloud Sync",
-                    detail: cloudStatusDetail
-                ) {
-                    MemoraToggle(isOn: Binding(
-                        get: { settings.iCloudSync },
-                        set: { value in
-                            settings.iCloudSync = value
-                            toast.show("iCloud Sync will update after Memora restarts")
-                        }
-                    ))
+                if AppConfig.isCloudSyncAvailable {
+                    SettingsRow(
+                        icon: .cloud,
+                        label: "iCloud Sync",
+                        detail: cloudStatusDetail
+                    ) {
+                        MemoraToggle(isOn: Binding(
+                            get: { settings.iCloudSync },
+                            set: { value in
+                                settings.iCloudSync = value
+                                toast.show("iCloud Sync will update after Memora restarts")
+                            }
+                        ))
+                    }
+                    .disabled(PersistenceController.didFallBackToMemory)
+                } else {
+                    // This build keeps the notebook on the device; there is
+                    // nothing to switch, so the row states it rather than
+                    // offering a toggle that would do nothing.
+                    SettingsRow(icon: .cloud, label: "iCloud Sync", detail: "On this device") {
+                        EmptyView()
+                    }
                 }
-                .disabled(PersistenceController.didFallBackToMemory)
 
                 Button { navigator.push(.export) } label: {
                     SettingsRow(icon: .share, label: "Export", detail: "PDF · Text · Images") {
@@ -318,11 +337,33 @@ struct SettingsView: View {
                 .buttonStyle(.plain)
 
                 Button { navigator.push(.privacy) } label: {
-                    SettingsRow(icon: .lock, label: "Privacy", showsSeparator: false) {
+                    SettingsRow(
+                        icon: .lock,
+                        label: "Privacy",
+                        showsSeparator: AppConfig.current.showsDebugTools
+                    ) {
                         Glyph(.chevron, size: 14).foregroundStyle(tokens.ink3)
                     }
                 }
                 .buttonStyle(.plain)
+
+                // A diagnostic, not a feature. It draws the notebook's own
+                // structure over the page so a spot that will not take a
+                // stroke can say why, instead of the reader having to describe
+                // a feeling. Development and staging builds only.
+                if AppConfig.current.showsDebugTools {
+                    SettingsRow(
+                        icon: .warning,
+                        label: "Show page diagnostics",
+                        detail: "Draws segment edges and which areas accept the pen",
+                        showsSeparator: false
+                    ) {
+                        MemoraToggle(isOn: Binding(
+                            get: { settings.showsNotebookDiagnostics },
+                            set: { settings.showsNotebookDiagnostics = $0 }
+                        ))
+                    }
+                }
             }
         }
         .padding(.bottom, 30)
@@ -341,9 +382,59 @@ struct SettingsView: View {
 
 // MARK: - Pushed settings pages
 
+/// Where the notebook lives. Honest about this build: with iCloud sync not
+/// offered, the notebook is on this device only, and the page says how to
+/// keep a copy instead of showing a switch that does nothing.
+struct ICloudView: View {
+    @Environment(\.tokens) private var tokens
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.navigator) private var navigator
+    @Environment(\.appSettings) private var settings
+
+    var body: some View {
+        MemoraPage {
+            BackRow(title: "iCloud") { dismiss() }
+
+            if AppConfig.isCloudSyncAvailable {
+                section("Notebook sync",
+                        "Your notebook syncs through your Apple Account to your other iPad, iPhone and Mac signed in with it. Changing this takes effect the next time Memora opens.")
+                SettingsGroup {
+                    SettingsRow(icon: .cloud, label: "iCloud Sync", showsSeparator: false) {
+                        MemoraToggle(isOn: Binding(get: { settings.iCloudSync }, set: { settings.iCloudSync = $0 }))
+                    }
+                }
+                .padding(.bottom, 26)
+            } else {
+                section("Saved on this device",
+                        "Your notebook — every stroke, note and task — is stored on this device, and it works completely offline. It is not synced to iCloud in this version of Memora.")
+                section("Keeping a copy",
+                        "Your device's own iCloud Backup includes Memora when it is turned on (Settings › your name › iCloud › iCloud Backup). You can also export the whole notebook as a PDF, images or text at any time.")
+                Button { navigator.push(.export) } label: {
+                    SettingsGroup {
+                        SettingsRow(icon: .share, label: "Export notebook", detail: "PDF · Text · Images", showsSeparator: false) {
+                            Glyph(.chevron, size: 14).foregroundStyle(tokens.ink3)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 26)
+            }
+        }
+    }
+
+    private func section(_ title: String, _ body: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).memoraHeadline().foregroundStyle(tokens.ink)
+            Text(body).memoraParagraph().foregroundStyle(tokens.ink2).measure(56)
+        }
+        .padding(.bottom, 26)
+    }
+}
+
 struct PrivacyView: View {
     @Environment(\.tokens) private var tokens
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.weatherStore) private var weather
 
     var body: some View {
         MemoraPage {
@@ -360,6 +451,12 @@ struct PrivacyView: View {
                         .measure(56)
                 }
                 .padding(.bottom, 26)
+            }
+
+            // WeatherKit's attribution, wherever the reader might look for it.
+            if weather.snapshot != nil, let attribution = weather.attribution {
+                WeatherAttributionView(attribution: attribution)
+                    .padding(.bottom, 26)
             }
         }
     }

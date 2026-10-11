@@ -33,6 +33,7 @@ final class AppSettings {
         static let periodicSummaries = "memora.ai.summaries"
         static let iCloudSync = "memora.sync.icloud"
         static let hasOnboarded = "memora.onboarding.complete"
+        static let notebookDiagnostics = "memora.debug.notebookDiagnostics"
     }
 
     enum Theme: String, CaseIterable {
@@ -123,6 +124,22 @@ final class AppSettings {
         didSet { defaults.set(hasCompletedOnboarding, forKey: StorageKey.hasOnboarded) }
     }
 
+    /// Draws the notebook's own machinery on top of the page: where one
+    /// segment ends and the next begins, which canvases are live, and whether
+    /// each is currently accepting the pen.
+    ///
+    /// It exists because "the page didn't take my writing there" is almost
+    /// impossible to act on. The notebook is a virtualised stack of canvases
+    /// and a region can refuse ink for reasons none of which are visible —
+    /// its ink still loading, its canvas not yet live. With this on, a spot
+    /// that will not take a stroke says why, at the moment it happens, and the
+    /// report stops being a feeling.
+    ///
+    /// Off by default, and it changes nothing about how the notebook behaves.
+    var showsNotebookDiagnostics: Bool {
+        didSet { defaults.set(showsNotebookDiagnostics, forKey: StorageKey.notebookDiagnostics) }
+    }
+
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -152,6 +169,7 @@ final class AppSettings {
         self.periodicSummaries = defaults.bool(forKey: StorageKey.periodicSummaries)
         self.iCloudSync = defaults.bool(forKey: StorageKey.iCloudSync)
         self.hasCompletedOnboarding = defaults.bool(forKey: StorageKey.hasOnboarded)
+        self.showsNotebookDiagnostics = defaults.bool(forKey: StorageKey.notebookDiagnostics)
     }
 
     /// On by default only where an Apple Pencil cannot exist: the Simulator
@@ -167,8 +185,13 @@ final class AppSettings {
     }
 
     /// Used before an `AppSettings` instance exists, while the SwiftData
-    /// container is being configured.
-    nonisolated static func cloudSyncPreference(defaults: UserDefaults = .standard) -> Bool {
+    /// container is being configured. A build without iCloud sync answers
+    /// no whatever the stored preference says.
+    nonisolated static func cloudSyncPreference(
+        defaults: UserDefaults = .standard,
+        buildAllowsSync: Bool = AppConfig.isCloudSyncAvailable
+    ) -> Bool {
+        guard buildAllowsSync else { return false }
         defaults.register(defaults: [StorageKey.iCloudSync: true])
         return defaults.bool(forKey: StorageKey.iCloudSync)
     }

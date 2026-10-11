@@ -25,6 +25,10 @@ struct CalendarScreen: View {
     @Environment(\.toastCenter) private var toast
 
     @Query(sort: \NoteEvent.startDate) private var events: [NoteEvent]
+    /// Dated tasks belong on the calendar too — above all the ones the reader
+    /// put on their calendar from Today's Tasks, which this screen used not to
+    /// show at all ("I added it to Calendar and it isn't on that day").
+    @Query(sort: \NoteTask.createdAt) private var tasks: [NoteTask]
 
     @State private var monthAnchor: Date = Calendar.memora.startOfMonth(for: .now)
     @State private var selectedDay: Date?
@@ -193,8 +197,9 @@ struct CalendarScreen: View {
         let isToday = calendar.isDateInToday(day)
         let isSelected = selectedDay.map { calendar.isDate($0, inSameDayAs: day) } ?? false
         let dayEvents = events(on: day)
-        let hasCalendar = dayEvents.contains { $0.isInCalendar }
-        let hasPending = dayEvents.contains { !$0.isInCalendar }
+        let dayTasks = tasks(on: day)
+        let hasCalendar = dayEvents.contains { $0.isInCalendar } || dayTasks.contains { $0.isInCalendar }
+        let hasPending = dayEvents.contains { !$0.isInCalendar } || dayTasks.contains { !$0.isInCalendar }
 
         return Button {
             selectedDay = isSelected ? nil : day
@@ -264,8 +269,9 @@ struct CalendarScreen: View {
     private var dayDetail: some View {
         if let selectedDay {
             let dayEvents = events(on: selectedDay)
+            let dayTasks = tasks(on: selectedDay)
             Block(title: selectedDay.formatted(.dateTime.weekday(.wide).day().month(.wide))) {
-                if dayEvents.isEmpty {
+                if dayEvents.isEmpty && dayTasks.isEmpty {
                     Text("Nothing on this day.")
                         .font(MemoraFont.callout)
                         .foregroundStyle(tokens.ink3)
@@ -279,20 +285,22 @@ struct CalendarScreen: View {
                                     }
                                 }
                                 if !event.isInCalendar {
-                                    Button("Add") { add(event) }
-                                        .font(MemoraFont.caption)
-                                        .fontWeight(.medium)
-                                        .foregroundStyle(tokens.blue)
-                                        .padding(.horizontal, 13)
-                                        .padding(.vertical, 7)
-                                        .glassCapsule(.g1, interactive: true)
+                                    addButton { add(event) }
+                                }
+                            }
+                        }
+                        ForEach(dayTasks) { task in
+                            HStack(spacing: 12) {
+                                taskRow(task)
+                                if !task.isInCalendar {
+                                    addButton { calendarDraft = CalendarEventDraft(task: task) }
                                 }
                             }
                         }
                     }
                 }
             }
-        } else if events.isEmpty {
+        } else if events.isEmpty && !tasks.contains(where: { $0.dueDate != nil && !$0.isDone }) {
             EmptyStateView(
                 icon: .calendar,
                 title: "No dates yet",
@@ -302,7 +310,79 @@ struct CalendarScreen: View {
     }
 
     private func events(on day: Date) -> [NoteEvent] {
-        events.filter { calendar.isDate($0.startDate, inSameDayAs: day) }
+        events.filter { !$0.isDismissed && calendar.isDate($0.startDate, inSameDayAs: day) }
+    }
+
+    private func tasks(on day: Date) -> [NoteTask] {
+        Self.tasks(tasks, shownOn: day, alongside: events, calendar: calendar)
+    }
+
+    /// The dated, open tasks that belong on `day`. A line that produced both
+    /// an event and its mirror task ("Call Rahul tomorrow at 5 pm") shows
+    /// once — as the event — not twice.
+    static func tasks(
+        _ tasks: [NoteTask],
+        shownOn day: Date,
+        alongside events: [NoteEvent],
+        calendar: Calendar
+    ) -> [NoteTask] {
+        let dayEvents = events.filter { calendar.isDate($0.startDate, inSameDayAs: day) }
+        let eventTitles = Set(dayEvents.map { $0.title.lowercased() })
+        return tasks.filter { task in
+            guard !task.isDone, let due = task.dueDate, calendar.isDate(due, inSameDayAs: day) else { return false }
+            return !eventTitles.contains(task.text.lowercased())
+        }
+    }
+
+    private func addButton(_ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text("Add")
+                .font(MemoraFont.caption)
+                .fontWeight(.medium)
+                .foregroundStyle(tokens.blue)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7)
+                .glassCapsule(.g1, interactive: true)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Add to Calendar")
+    }
+
+    private func taskRow(_ task: NoteTask) -> some View {
+        Button {
+            if let note = task.note { navigator.openNote(note.id, from: .calendar) }
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                Glyph(.check, size: 15)
+                    .foregroundStyle(tokens.blue)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(task.text)
+                        .font(MemoraFont.callout)
+                        .foregroundStyle(tokens.ink)
+                        .multilineTextAlignment(.leading)
+                    Text(taskStatus(task))
+                        .font(MemoraFont.caption)
+                        .foregroundStyle(tokens.ink3)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(task.text). \(taskStatus(task))")
+    }
+
+    private func taskStatus(_ task: NoteTask) -> String {
+        var parts: [String] = []
+        if task.dueHasTime, let due = task.dueDate {
+            parts.append(due.formatted(date: .omitted, time: .shortened))
+        }
+        parts.append(task.isInCalendar ? "On your calendar" : "Task from your notebook")
+        return parts.joined(separator: " · ")
     }
 
     private func add(_ event: NoteEvent) {
@@ -311,6 +391,18 @@ struct CalendarScreen: View {
 
     private func applyCalendarSave(_ outcome: CalendarSaveOutcome) {
         let draft = outcome.draft
+        if let taskID = draft.sourceTaskID, let task = tasks.first(where: { $0.id == taskID }) {
+            task.dueDate = draft.startDate
+            task.dueHasTime = !draft.isAllDay
+            task.isInCalendar = true
+            task.calendarEventIdentifier = outcome.eventIdentifier
+            if let reminderIdentifier = outcome.reminderIdentifier {
+                task.isInReminders = true
+                task.reminderIdentifier = reminderIdentifier
+            }
+            toast.show(outcome.toastMessage)
+            return
+        }
         guard let sourceID = draft.sourceEventID,
               let event = events.first(where: { $0.id == sourceID }) else { return }
         event.title = draft.title

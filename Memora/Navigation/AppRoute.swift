@@ -61,6 +61,7 @@ enum AppDestination: Hashable {
     case note(id: UUID)
     case calendar
     case privacy
+    case iCloud
     case export
     case pencilSqueeze
     case pencilDoubleTap
