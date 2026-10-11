@@ -34,7 +34,10 @@ and the steps under each one say the same thing in words.
 - **TestFlight:** builds 1.0 (1), (2) and (3) uploaded. Build **3** carries the
   fixes from live iPad testing. The source for build 3 is git tag
   **`v1.0-build3`**; the zip is `Memora-1.0-build3-source.zip`.
-- **Next build is 4.** `CURRENT_PROJECT_VERSION = 4` is already set in
+- **Build 4 is uploaded too** (App Store Connect's highest build was 4 on
+  11 Oct). The GitHub workflow picks the next number by itself. When uploading
+  from a Mac, set `CURRENT_PROJECT_VERSION` above the highest build first.
+- Build 4 was set in
   `Config/Base.xcconfig`. It adds what came after build 3: a dismiss **×** for
   suggested dates on Home, and the iCloud row in Settings opening a page.
   Upload it with `Scripts/upload_testflight.sh` (§6) and add it to the Testing
@@ -214,6 +217,37 @@ flowchart TD
    If it says "Missing Compliance", choose "None of the algorithms".
 
 ---
+
+## 6b. Uploading without a Mac (GitHub Actions)
+
+Your Apple ID cannot manage signing on Uwais's team (Xcode shows a red ⊗ next
+to "Certificates, Identifiers & Profiles" — an Individual membership allows
+that only for the Account Holder), so Xcode Cloud cannot be set up from your
+account. The team API key can sign, so the upload script runs on a Mac in
+GitHub's cloud instead.
+
+**Use it:** GitHub → `Sidharthavyas/Memora-` → **Actions** → **Upload to
+TestFlight** → **Run workflow** (pick the branch). About 10–15 minutes; the
+build number is chosen automatically. Then add the build to the Testing group
+as usual. The `.ipa` is kept as a downloadable artifact for 30 days.
+
+**Secrets it needs** (repo → Settings → Secrets and variables → Actions → New
+repository secret), set once:
+
+| Name | Value |
+|---|---|
+| `ASC_KEY_ID` | `5CX537694B` |
+| `ASC_ISSUER_ID` | `4df549c9-bd56-407d-9fe1-1a66c0c5c8b1` |
+| `ASC_KEY_P8_BASE64` | `base64 -i ~/.appstoreconnect/private_keys/AuthKey_5CX537694B.p8 \| pbcopy` |
+| `DIST_KEY_BASE64` | `base64 -i ~/.appstoreconnect/signing/distribution.key \| pbcopy` |
+| `DIST_CER_BASE64` | `base64 -i ~/.appstoreconnect/signing/distribution.cer \| pbcopy` |
+
+(Each `pbcopy` command puts the value on the clipboard — paste it into GitHub.)
+
+**If it fails:** open the run's log. "Secret … is not set" → add it. An Xcode
+or SDK error → GitHub's macOS image may be too old; run again with a newer
+image name in the **runner** box (see GitHub's list of macOS runner images).
+Private repositories pay for macOS minutes beyond GitHub's free allowance.
 
 ## 7. Everyday development
 

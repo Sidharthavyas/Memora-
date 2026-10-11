@@ -18,7 +18,15 @@
 #      Apple finishes processing (usually 10–30 minutes).
 #
 # Before each new upload, raise CURRENT_PROJECT_VERSION in Config/Base.xcconfig:
-# App Store Connect refuses a build number it has already seen.
+# App Store Connect refuses a build number it has already seen. Or pass
+# --auto-build-number to use one more than the highest build Apple already has
+# (what the GitHub Actions workflow does).
+#
+# Keychain: the login keychain by default; set SIGNING_KEYCHAIN to use another
+# (CI creates a temporary one). If the certificate files exist in
+# ~/.appstoreconnect/signing but the identity is not in the keychain — a fresh
+# CI machine — it is imported from those files instead of creating a new
+# certificate (a team may only have a few).
 #
 # The API key is a secret. It lives in ~/.appstoreconnect/private_keys/, never
 # in this repository. Override the defaults below with environment variables:
@@ -32,6 +40,7 @@ cd "$ROOT"
 
 TEAM_ID=53994K4L4U
 BUNDLE_ID=com.memora.notebook
+APP_ID=6820574339   # App Store Connect "Memora Noter"
 SCHEME=Memora
 # Each run's profile gets its own name. Xcode tidies its profiles folder in
 # the background and, given two profiles with the same name, keeps the older
@@ -44,6 +53,15 @@ ASC_ISSUER_ID=${ASC_ISSUER_ID:-4df549c9-bd56-407d-9fe1-1a66c0c5c8b1}
 ASC_KEY_PATH=${ASC_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8}
 
 SIGN_DIR=$HOME/.appstoreconnect/signing
+AUTO_BUILD=0
+for arg in "$@"; do
+    case $arg in
+        --auto-build-number) AUTO_BUILD=1 ;;
+        *) echo "unknown option: $arg" >&2; exit 64 ;;
+    esac
+done
+KEYCHAIN=${SIGNING_KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}
+
 WORK=$(mktemp -d -t memora-upload)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -137,6 +155,13 @@ def create_profile(bundle, name, cert_id, out_path, prefix):
     open(out_path, "wb").write(base64.b64decode(d["data"]["attributes"]["profileContent"]))
     print(d["data"]["attributes"]["uuid"])
 
+def latest_build_number(app_id):
+    """Highest numeric CFBundleVersion App Store Connect has for the app."""
+    d = call("GET", f"/v1/builds?filter[app]={app_id}&limit=200&fields[builds]=version")
+    numbers = [int(b["attributes"]["version"]) for b in d.get("data", [])
+               if str(b["attributes"].get("version", "")).isdigit()]
+    print(max(numbers) if numbers else 0)
+
 import urllib.parse
 if __name__ == "__main__":
     globals()[sys.argv[1]](*sys.argv[2:])
@@ -154,6 +179,28 @@ mkdir -p "$SIGN_DIR"
 chmod 700 "$SIGN_DIR"
 CER=$SIGN_DIR/distribution.cer
 
+import_identity() {
+    # Apple's intermediate certificate, without which the identity is not trusted.
+    curl -fsSL -o "$WORK/AppleWWDRCAG3.cer" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
+    security import "$WORK/AppleWWDRCAG3.cer" -k "$KEYCHAIN" >/dev/null 2>&1 || true
+
+    # Bundle key + certificate and import, allowing codesign to use the key
+    # without a prompt.
+    P12_PASS=$(openssl rand -hex 16)
+    openssl x509 -inform DER -in "$CER" -out "$WORK/distribution.pem"
+    openssl pkcs12 -export -legacy -inkey "$SIGN_DIR/distribution.key" -in "$WORK/distribution.pem" \
+        -out "$WORK/distribution.p12" -passout "pass:$P12_PASS" 2>/dev/null \
+      || openssl pkcs12 -export -inkey "$SIGN_DIR/distribution.key" -in "$WORK/distribution.pem" \
+        -out "$WORK/distribution.p12" -passout "pass:$P12_PASS"
+    security import "$WORK/distribution.p12" -k "$KEYCHAIN" \
+        -P "$P12_PASS" -T /usr/bin/codesign -T /usr/bin/security
+    # On a CI keychain, let codesign use the key without a UI prompt.
+    if [ -n "${SIGNING_KEYCHAIN_PASSWORD:-}" ]; then
+        security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$SIGNING_KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+    fi
+}
+
 if [ ! -f "$CER" ]; then
     echo "None yet. Creating one for team $TEAM_ID (first run only)."
     openssl genrsa -out "$SIGN_DIR/distribution.key" 2048 2>/dev/null
@@ -161,25 +208,17 @@ if [ ! -f "$CER" ]; then
     openssl req -new -key "$SIGN_DIR/distribution.key" -out "$SIGN_DIR/distribution.csr" \
         -subj "/CN=Memora Distribution/C=IN"
     asc create_certificate "$SIGN_DIR/distribution.csr" "$CER" >/dev/null
-
-    # Apple's intermediate certificate, without which the identity is not trusted.
-    curl -fsSL -o "$WORK/AppleWWDRCAG3.cer" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
-    security import "$WORK/AppleWWDRCAG3.cer" -k "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1 || true
-
-    # Bundle key + certificate and import into the login keychain, allowing
-    # codesign to use the key without a prompt.
-    P12_PASS=$(openssl rand -hex 16)
-    openssl x509 -inform DER -in "$CER" -out "$WORK/distribution.pem"
-    openssl pkcs12 -export -legacy -inkey "$SIGN_DIR/distribution.key" -in "$WORK/distribution.pem" \
-        -out "$WORK/distribution.p12" -passout "pass:$P12_PASS" 2>/dev/null \
-      || openssl pkcs12 -export -inkey "$SIGN_DIR/distribution.key" -in "$WORK/distribution.pem" \
-        -out "$WORK/distribution.p12" -passout "pass:$P12_PASS"
-    security import "$WORK/distribution.p12" -k "$HOME/Library/Keychains/login.keychain-db" \
-        -P "$P12_PASS" -T /usr/bin/codesign -T /usr/bin/security
+    import_identity
 fi
 
 CERT_ID=$(asc certificate_id "$CER")
 IDENTITY_SHA=$(openssl x509 -inform DER -in "$CER" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+# A fresh machine (CI) has the certificate files but not the identity.
+if ! security find-identity -v -p codesigning | grep -q "$IDENTITY_SHA"; then
+    [ -f "$SIGN_DIR/distribution.key" ] || fail "distribution.key is missing from $SIGN_DIR"
+    echo "Importing the existing distribution certificate into $KEYCHAIN"
+    import_identity
+fi
 security find-identity -v -p codesigning | grep -q "$IDENTITY_SHA" \
     || fail "The distribution certificate exists but is not usable in the login keychain. Open Keychain Access and check 'Apple Distribution' has its private key."
 echo "Using Apple Distribution identity $IDENTITY_SHA"
@@ -246,6 +285,12 @@ echo "Profile $PROFILE_UUID covers every entitlement the build needs."
 SETTINGS=$(xcodebuild -showBuildSettings -scheme "$SCHEME" -configuration Release 2>/dev/null)
 BUILD=$(printf '%s\n' "$SETTINGS" | sed -n 's/^ *CURRENT_PROJECT_VERSION = //p' | head -1)
 VERSION=$(printf '%s\n' "$SETTINGS" | sed -n 's/^ *MARKETING_VERSION = //p' | head -1)
+if [ "$AUTO_BUILD" = 1 ]; then
+    LATEST=$(asc latest_build_number "$APP_ID")
+    NEXT=$((LATEST + 1))
+    [ "$NEXT" -gt "$BUILD" ] && BUILD=$NEXT
+    echo "App Store Connect's highest build is $LATEST; using $BUILD"
+fi
 step "Archiving Memora $VERSION ($BUILD)"
 
 ARCHIVE=$WORK/Memora.xcarchive
@@ -255,6 +300,7 @@ xcodebuild archive \
     -archivePath "$ARCHIVE" \
     -derivedDataPath "$WORK/DerivedData" \
     DEVELOPMENT_TEAM="$TEAM_ID" \
+    CURRENT_PROJECT_VERSION="$BUILD" \
     CODE_SIGN_STYLE=Manual \
     CODE_SIGN_IDENTITY="$IDENTITY_SHA" \
     PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
