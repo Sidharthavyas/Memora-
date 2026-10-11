@@ -1,0 +1,76 @@
+# Build Memora and run the unit tests on every push — the check that tells a
+# change made without a Mac (e.g. Claude Code on Windows) whether it compiles
+# and still passes, before anything is uploaded to TestFlight.
+#
+# Read a failure from a terminal:  gh run view --log-failed
+# The run's Summary also lists the first compiler/test errors.
+#
+# UI tests are not run here (slow, and some need Calendar access granted on
+# the simulator); run them on a Mac before a release.
+
+name: Build and test
+
+on:
+  push:
+    paths-ignore: ["**.md", "Tests/Fixtures/**/*.md"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Use the newest Xcode on the runner
+        run: |
+          XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Pick a simulator
+        run: |
+          # An iPad first (Memora is iPad-first), otherwise any iPhone.
+          LIST=$(xcrun simctl list devices available)
+          UDID=$(printf '%s\n' "$LIST" | grep -E '^\s+iPad' | head -1 | grep -oE '[0-9A-F-]{36}' || true)
+          [ -n "$UDID" ] || UDID=$(printf '%s\n' "$LIST" | grep -E '^\s+iPhone' | head -1 | grep -oE '[0-9A-F-]{36}')
+          echo "Simulator: $(printf '%s\n' "$LIST" | grep "$UDID")"
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+
+      - name: Build and run unit tests
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -scheme Memora \
+            -destination "id=$SIM_UDID" \
+            -only-testing:MemoraTests \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -resultBundlePath "$RUNNER_TEMP/Tests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$RUNNER_TEMP/test.log" | grep -E "error:|Test Case .* failed|\*\* TEST|Executed [0-9]+ tests" || true
+          grep -q "\*\* TEST SUCCEEDED \*\*" "$RUNNER_TEMP/test.log"
+
+      - name: Summarise failures
+        if: failure()
+        run: |
+          {
+            echo "## Build or test failures"
+            echo '```'
+            grep -E "error:|Test Case .* failed" "$RUNNER_TEMP/test.log" | sed 's|/Users/runner/work/[^/]*/[^/]*/||' | sort -u | head -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:|Test Case .* failed" "$RUNNER_TEMP/test.log" | sed 's|/Users/runner/work/[^/]*/[^/]*/||' | sort -u | head -60
+
+      - name: Keep the test results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tests.xcresult
+          path: ${{ runner.temp }}/Tests.xcresult
+          retention-days: 7

@@ -253,6 +253,20 @@ or SDK error → GitHub's macOS image may be too old; run again with a newer
 image name in the **runner** box (see GitHub's list of macOS runner images).
 Private repositories pay for macOS minutes beyond GitHub's free allowance.
 
+## 6c. Working from Windows with Claude Code
+
+1. Install Git, GitHub CLI (`winget install GitHub.cli`) and Claude Code. Run
+   `gh auth login`, then clone the repo.
+2. Tell Claude Code the problem. It changes the code and pushes.
+3. **Build and test** runs on GitHub's Mac automatically and tells it whether
+   the app still builds and the unit tests pass; it reads failures itself
+   (`gh run view --log-failed`) and fixes them.
+4. When it's green: **Actions → Upload to TestFlight → Run workflow**.
+5. Test on the iPhone/iPad from the **TestFlight app** (no cable or developer
+   mode — those need a Mac).
+
+`CLAUDE.md` tells Claude Code this loop, so you don't have to.
+
 ## 7. Everyday development
 
 | Task | How |

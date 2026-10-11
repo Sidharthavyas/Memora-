@@ -99,3 +99,34 @@ screen at a time.
   `UITests/CalendarFlowUITests` (typed fixture via `-MemoraUITestNote`).
 - Don't loosen a threshold in `HandwritingCorpusTests` without a measured
   reason recorded next to it. Synthetic numbers are not real-hand accuracy.
+
+## Working without a Mac (e.g. Claude Code on Windows)
+
+There is no iOS compiler or simulator off macOS, so never claim a change
+builds or works until CI says so. The loop:
+
+1. Make the change. Keep it small; follow the rules above.
+2. Commit and push (`main`, or a branch + pull request).
+3. CI runs automatically — **Build and test** (`.github/workflows/ci.yml`):
+   builds the app and runs the unit tests (`MemoraTests`) on a GitHub-hosted Mac.
+   - Watch: `gh run watch` (or `gh run list --workflow ci.yml -L 1`).
+   - On failure: `gh run view --log-failed`, or the run's Summary, which lists
+     the first compiler/test errors. Fix, push, repeat until green.
+   - UI tests are not in CI; mention that they still need a Mac run before a
+     public release.
+4. Only when CI is green, upload: `gh workflow run testflight.yml --ref main`
+   (or GitHub → Actions → Upload to TestFlight → Run workflow). The build
+   number is chosen automatically. Check: `gh run watch`.
+5. The user tests on the iPhone/iPad through the TestFlight app (no developer
+   mode or cable — that needs Xcode on a Mac). Crash reports: App Store
+   Connect → Memora Noter → TestFlight → Crashes / Feedback.
+
+Setup on a Windows machine (once): install Git and GitHub CLI
+(`winget install GitHub.cli`), run `gh auth login`, clone
+`https://github.com/Sidharthavyas/Memora-.git`. No Apple keys are needed
+locally — they live in GitHub Secrets (`ASC_*`, `DIST_*`).
+
+Thresholds in `HandwritingCorpusTests` / `RealHandwritingTests` were measured
+on a local iOS 26.5 simulator; if CI's simulator runtime differs and they
+fail by a small margin with no code change, re-measure there rather than
+weakening them blindly, and record the new baseline next to the threshold.
