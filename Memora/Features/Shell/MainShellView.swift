@@ -119,6 +119,8 @@ extension View {
                     CalendarScreen()
                 case .privacy:
                     PrivacyView()
+                case .iCloud:
+                    ICloudView()
                 case .export:
                     ExportView()
                 case .pencilSqueeze:

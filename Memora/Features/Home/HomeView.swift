@@ -120,7 +120,11 @@ struct HomeView: View {
             CalendarSyncCard(
                 events: pendingEvents,
                 onAdd: { addEvent($0) },
-                onAddAll: { addAll() }
+                onAddAll: { addAll() },
+                onDismiss: { event in
+                    Task { await store.dismissEvent(id: event.id) }
+                    toast.show("Won't suggest that date again")
+                }
             )
             .padding(.top, 34)
         }
@@ -435,11 +439,11 @@ struct HomeView: View {
     }
 
     private var upcomingEvents: [NoteEvent] {
-        events.filter { $0.startDate > .now }.prefix(3).map { $0 }
+        events.filter { $0.startDate > .now && !$0.isDismissed }.prefix(3).map { $0 }
     }
 
     private var pendingEvents: [NoteEvent] {
-        events.filter { !$0.isInCalendar && $0.startDate > .now.addingTimeInterval(-86_400) }
+        events.filter { !$0.isInCalendar && !$0.isDismissed && $0.startDate > .now.addingTimeInterval(-86_400) }
     }
 
     private var continueWritingSubtitle: String {
@@ -733,6 +737,8 @@ struct CalendarSyncCard: View {
     let events: [NoteEvent]
     let onAdd: (NoteEvent) -> Void
     let onAddAll: () -> Void
+    /// "Not for my calendar": the date leaves Home and is not offered again.
+    var onDismiss: ((NoteEvent) -> Void)? = nil
 
     @Environment(\.tokens) private var tokens
     @Environment(\.memoraAppearance) private var appearance
@@ -837,6 +843,20 @@ struct CalendarSyncCard: View {
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+
+            if let onDismiss {
+                Button { onDismiss(event) } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(tokens.ink3)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                        .padding(-8)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss \(event.title)")
+                .accessibilityHint("Not for your calendar. It won't be suggested again.")
+            }
         }
         .padding(.vertical, 11)
         .overlay(alignment: .bottom) {
@@ -844,6 +864,6 @@ struct CalendarSyncCard: View {
                 Rectangle().fill(tokens.sep).frame(height: 0.5)
             }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 }

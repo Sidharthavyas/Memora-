@@ -29,13 +29,16 @@ screen at a time.
 - Distribution signing identity: `~/.appstoreconnect/signing/` + login keychain.
 - TestFlight internal group "Testing" containing Uwais.
 
-## State (2026-10-09)
+## State (2026-10-11) — see HANDOVER.md §2 first
 
 - Work branch `manual-task-fallback-and-recognition-hardening` (not yet merged
   to `main`). `iphone-duo-support` holds a held-back iPhone Duo change — paid
   add-on; do not merge without the user saying the client approved.
-- Build 1.0 (1) delivered via TestFlight. `CURRENT_PROJECT_VERSION = 2`; ask the
-  user / check App Store Connect whether 2 was uploaded before bumping.
+- Builds 1.0 (1)–(3) uploaded; build 3 = tag `v1.0-build3`.
+  `CURRENT_PROJECT_VERSION = 4` (dismiss × on Home, iCloud page) — not yet
+  uploaded; confirm in App Store Connect before bumping again.
+- Real-iPad feedback (11 Oct): recognition and summaries good. The tester's
+  pages are fixtures in `Tests/Fixtures/RealHandwriting`.
 - iCloud sync implemented but OFF (`MemoraCloudSyncAvailable = NO`); never turn
   it on unless the user says the client asked. Steps: `HANDOVER.md` §8.
 - Pending: iPhone Duo (needs Xcode 27.1 + Duo simulator), Pencil on iPhone Duo

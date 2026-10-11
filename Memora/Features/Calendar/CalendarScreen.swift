@@ -310,7 +310,7 @@ struct CalendarScreen: View {
     }
 
     private func events(on day: Date) -> [NoteEvent] {
-        events.filter { calendar.isDate($0.startDate, inSameDayAs: day) }
+        events.filter { !$0.isDismissed && calendar.isDate($0.startDate, inSameDayAs: day) }
     }
 
     private func tasks(on day: Date) -> [NoteTask] {

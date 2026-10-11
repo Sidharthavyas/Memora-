@@ -27,30 +27,42 @@ and the steps under each one say the same thing in words.
 
 ---
 
-## 2. Where the project stands (9 Oct 2026)
+## 2. Where the project stands — START HERE (11 Oct 2026)
 
-**Done and delivered**
+**Latest state**
 
-- Build **1.0 (1)** uploaded and sent to Uwais through TestFlight on 8 Oct.
-- Weather beside the date: Apple **WeatherKit** in the App Store build, with
-  Apple's required logo + "Other data sources" link (tap the temperature).
-  Your Xcode/simulator builds use **Open-Meteo** instead (free, real data),
-  because WeatherKit cannot work for the `.dev` app.
-- iCloud sync is **built but switched OFF** (client decides later — see §8).
-- Page-diagnostics switch hidden from the client's build.
-- Upload is one command: `Scripts/upload_testflight.sh` (see §6).
-- **UI test suite added** (21 tests: every screen, dark mode, huge and tiny
-  text, right-to-left, rotation, hostile search input, scribbling, onboarding).
-  It already found and fixed real bugs: VoiceOver read every tab as
-  "Main navigation"; page arrows, checkboxes and "Add" pills were too small or
-  only tappable on the word.
-
-**Check first when you return**
-
-- Was build **1.0 (2)** uploaded? Look in App Store Connect → Memora Noter →
-  TestFlight. If 1.0 (2) is there, the next upload must be **3**. If not, run
-  the upload (§6) — the build number is already 2.
+- **TestFlight:** builds 1.0 (1), (2) and (3) uploaded. Build **3** carries the
+  fixes from live iPad testing. The source for build 3 is git tag
+  **`v1.0-build3`**; the zip is `Memora-1.0-build3-source.zip`.
+- **Next build is 4.** `CURRENT_PROJECT_VERSION = 4` is already set in
+  `Config/Base.xcconfig`. It adds what came after build 3: a dismiss **×** for
+  suggested dates on Home, and the iCloud row in Settings opening a page.
+  Upload it with `Scripts/upload_testflight.sh` (§6) and add it to the Testing
+  group.
+- **Testers:** internal group **Testing** (Uwais, Nidhi). External group
+  **testers** (Madhura; public link `https://testflight.apple.com/join/DmrZhq9K`)
+  submitted to Beta App Review on 11 Oct with build 2.
+- **Tested on a real iPad (11 Oct):** handwriting recognition and the AI summary
+  work well. The tester's own pages are now test fixtures
+  (`Tests/Fixtures/RealHandwriting`).
+- **Tests:** about 390 unit + UI tests, all passing on the iPad Pro 13-inch
+  simulator. Measured baselines and the full bug history are in
+  **`TEST_REPORT.md`**.
 - The work branch has not been merged into `main` yet (see §5).
+
+**What works (delivered)**
+
+- Handwriting → text (Apple Vision with language correction and the reader's
+  own vocabulary) → tasks, reminders and calendar suggestions → Daily Summary
+  (Cloudflare Worker → Gemini, Groq fallback).
+- Weather beside the date: Apple **WeatherKit** in the App Store build, with
+  Apple's logo and legal link (tap the temperature). Xcode/simulator builds use
+  **Open-Meteo** instead, because WeatherKit cannot work for the `.dev` app.
+- "Add as task" is offered only after writing settles. Swipe a margin chip
+  left to keep it in Today's Tasks. Dismiss a suggested date with × on Home.
+- Calendar tab shows detected dates and dated tasks.
+- iCloud sync is **built but switched OFF** (client decides — see §8). The
+  Settings → iCloud page explains that the notebook is saved on the device.
 
 **Waiting on the client**
 
@@ -60,6 +72,12 @@ and the steps under each one say the same thing in words.
 - **Public App Store release** — screenshots, description, privacy policy URL,
   App Privacy answers, age rating, EU trader status (Uwais must do the trader
   status himself under *Business*).
+
+**Known, accepted**
+
+- Very messy handwriting will still be misread sometimes. That is expected;
+  more tuning has diminishing returns.
+- Pen options stay limited for now (tester's decision, 11 Oct).
 
 ---
 
@@ -299,6 +317,37 @@ claude plugin install apple-skills@indie-apple-stack
   Open-Meteo for weather. Check real WeatherKit only on TestFlight.
 
 ---
+
+## 12b. Developing on Windows or Linux (xtool) — checked 11 Oct 2026
+
+**Short answer: not for Memora as a full replacement. Use a cloud Mac.**
+
+[xtool](https://github.com/xtool-org/xtool) builds, signs and installs iOS
+apps from a **SwiftPM package** on Linux/WSL, using an iOS SDK it extracts from
+an `Xcode.xip` you download yourself. It does not cover what Memora needs:
+
+| Memora needs | xtool |
+|---|---|
+| SwiftData (`@Model` macros) — the whole notebook store | Apple-only macros don't build on Linux without reverse engineering |
+| Xcode project (`Memora.xcodeproj`, xcconfigs) | SwiftPM packages only — would need restructuring |
+| App icon / asset catalog | Not supported (raw image files only) |
+| Simulator, UI tests, Vision tests | No simulator — it's macOS-only |
+| Archive + upload to TestFlight (`upload_testflight.sh`) | Device install only; no App Store upload |
+| Debugging | Limited on iOS 17+ |
+
+**What works instead from a Windows PC:**
+
+1. **GitHub Actions macOS runner (recommended).** Edit code anywhere and push.
+   A workflow on a hosted Mac runs the tests and `Scripts/upload_testflight.sh`
+   with the API key stored as a GitHub secret. Builds reach TestFlight without
+   you owning a Mac. Private repos use paid macOS minutes, so check pricing.
+2. **Xcode Cloud** (App Store Connect → Xcode Cloud). Apple's own CI; the
+   Developer Program includes free compute hours each month. Set up once from
+   a Mac.
+3. **Rent a cloud Mac** (MacinCloud, AWS EC2 Mac) and use this guide as-is.
+
+xtool is fine for small SwiftPM experiments installed on your own device; just
+not for this app.
 
 ## 13. For an AI assistant
 

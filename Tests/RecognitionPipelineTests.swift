@@ -349,6 +349,31 @@ final class RecognitionPipelineTests: XCTestCase {
         XCTAssertFalse(engine.markers.contains { $0.id == marker.id })
     }
 
+    // MARK: Dismissed dates
+
+    /// Dismissing a suggested date (Home's ×, or "Not an event") must hold:
+    /// reading the same line again may not offer it afresh.
+    func testADismissedDateIsNotOfferedAgainWhenThePageIsReread() async {
+        let ocr = ScriptedOCR(readings: [3: "Call Rahul tomorrow at 5 pm", 4: "Call Rahul tomorrow at 5 pm"])
+        await makeEngine(ocr: ocr)
+        write(ink(strokes: 3))
+        let created = await eventually {
+            ((try? ModelContext(self.container).fetch(FetchDescriptor<NoteEvent>())) ?? []).count == 1
+        }
+        XCTAssertTrue(created)
+        let event = ((try? ModelContext(container).fetch(FetchDescriptor<NoteEvent>())) ?? [])[0]
+        await store.dismissEvent(id: event.id)
+
+        // The page changes and is read again; the line is the same.
+        write(ink(strokes: 4))
+        _ = await eventually { ocr.calls.contains(4) }
+        try? await Task.sleep(for: .seconds(1))
+
+        let events = (try? ModelContext(container).fetch(FetchDescriptor<NoteEvent>())) ?? []
+        let offered = events.filter { !$0.isDismissed && !$0.isInCalendar }
+        XCTAssertTrue(offered.isEmpty, "Re-reading offered the dismissed date again: \(events.map { ($0.title, $0.isDismissed) })")
+    }
+
     // MARK: Many topics
 
     func testSeveralTopicsInOneNoteBecomeSeparateItems() async {

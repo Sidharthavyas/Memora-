@@ -112,6 +112,20 @@ final class InteractionUITests: MemoraUITestCase {
 
     // MARK: Settings
 
+    /// Regression: the iCloud row showed a chevron and did nothing.
+    func testTheICloudRowOpensItsPage() {
+        launch()
+        waitForShell()
+        open("Settings")
+        let row = app.buttons["iCloud notebook sync"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        XCTAssertTrue(app.staticTexts["Saved on this device"].waitForExistence(timeout: 5),
+                      "Tapping iCloud did not open anything")
+        screenshot("Settings – iCloud")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Export notebook'")).firstMatch.exists)
+    }
+
     func testSettingsPagesOpenAndClose() {
         launch()
         waitForShell()

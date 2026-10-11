@@ -211,6 +211,33 @@ final class CalendarFlowUITests: MemoraUITestCase {
         screenshot("Calendar day after adding")
     }
 
+    // MARK: Dismissing on Home
+
+    func testASuggestedDateCanBeDismissedOnHome() throws {
+        launch(LaunchOptions(startTab: "notebook", note: "Call Rahul tomorrow at 5 pm"))
+        waitForShell()
+        _ = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Calendar detected: '")).firstMatch
+            .waitForExistence(timeout: 12)
+        open("Home")
+
+        let dismiss = app.buttons["Dismiss Call Rahul"]
+        XCTAssertTrue(dismiss.waitForExistence(timeout: 5), "No way to dismiss the suggested date on Home")
+        screenshot("Home with a suggested date")
+        dismiss.tap()
+
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: dismiss)
+        waitForExpectations(timeout: 5)
+        XCTAssertFalse(app.staticTexts["1 new date not on your calendar yet"].exists, "The card stayed")
+        screenshot("Home after dismissing")
+
+        // And it is gone from the notebook margin too.
+        open("Notebook")
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Calendar detected: Call Rahul'")).firstMatch
+                        .waitForExistence(timeout: 3), "Still offered in the margin after dismissing")
+        try requireRunnerCalendarAccess()
+        XCTAssertTrue(createdEvents(titled: nil).isEmpty, "Dismissing wrote to Calendar")
+    }
+
     // MARK: Nothing to schedule
 
     func testNegationsAndCancellationsOfferNothingToSchedule() throws {

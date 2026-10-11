@@ -862,7 +862,7 @@ actor NotebookStore {
         }
 
         for event in note.events ?? [] {
-            guard !incomingEventIDs.contains(event.id), !event.isInCalendar else { continue }
+            guard !incomingEventIDs.contains(event.id), !event.isInCalendar, !event.isDismissed else { continue }
             deleteDetections(relatedEventID: event.id)
             modelContext.delete(event)
         }
@@ -879,7 +879,7 @@ actor NotebookStore {
                     relatedTaskID: task.id
                 )
             }
-            for event in (note.events ?? []) where !event.isInCalendar {
+            for event in (note.events ?? []) where !event.isInCalendar && !event.isDismissed {
                 addDetectionIfNeeded(
                     kind: .event,
                     title: event.title,
@@ -1454,7 +1454,8 @@ actor NotebookStore {
                 let key = "\(sourceID.uuidString):\(event.title.lowercased()):\(minute)"
                 guard !incomingEventKeys.contains(key),
                       !event.isLocallyExtracted,
-                      !event.isInCalendar else { continue }
+                      !event.isInCalendar,
+                      !event.isDismissed else { continue }
                 deleteDetections(relatedEventID: event.id)
                 modelContext.delete(event)
             }
@@ -1591,7 +1592,7 @@ actor NotebookStore {
 
         for event in note.events ?? [] {
             guard !keptEventIDs.contains(event.id) else { continue }
-            guard event.isLocallyExtracted, !event.isInCalendar else { continue }
+            guard event.isLocallyExtracted, !event.isInCalendar, !event.isDismissed else { continue }
             deleteDetections(relatedEventID: event.id)
             modelContext.delete(event)
         }
@@ -2065,6 +2066,20 @@ actor NotebookStore {
         modelContext.delete(note)
         save("delete note \(Log.tag(id))")
         return taskIDs
+    }
+
+    /// The reader dismissed a suggested date. It stays recorded — so the same
+    /// line read again matches it instead of offering it afresh — but it is
+    /// never offered on Home, in the Calendar tab or in the margin again.
+    func dismissEvent(id: UUID) {
+        let descriptor = FetchDescriptor<NoteEvent>(predicate: #Predicate { $0.id == id })
+        guard let event = try? modelContext.fetch(descriptor).first, !event.isInCalendar else { return }
+        event.isDismissed = true
+        let detections = (try? modelContext.fetch(FetchDescriptor<MarginDetection>())) ?? []
+        for detection in detections where detection.relatedEventID == id {
+            detection.isResolved = true
+        }
+        save("dismiss suggested date")
     }
 
     /// When a detected event starts, for turning its chip into a dated task.
