@@ -46,6 +46,7 @@ final class DailySummaryCoordinator {
     /// Restarted by every recognition pass, so it measures the pause since the
     /// *last* thing written rather than the first.
     private var automaticRefresh: _Concurrency.Task<Void, Never>?
+    private var automaticGeneration: _Concurrency.Task<Void, Never>?
 
     init(client: AIClient, store: NotebookStore, settings: AppSettings = AppSettings()) {
         self.client = client
@@ -121,11 +122,24 @@ final class DailySummaryCoordinator {
 
     private func scheduleAutomaticRefresh() {
         guard isEnabled else { return }
+        // Only the *waiting* is restarted by new writing. The summary request
+        // itself runs in its own task: it used to share this one, so writing
+        // while a summary was being made cancelled the request mid-flight,
+        // which was recorded as a failure, backed off for 15+ minutes and
+        // showed "Memora will try the Daily Summary again later". A summary
+        // that finishes after newer writing is discarded by the content-hash
+        // check, and this timer asks again once the writing settles.
         automaticRefresh?.cancel()
         let wait = quietPeriod
         automaticRefresh = _Concurrency.Task { [weak self] in
             try? await _Concurrency.Task.sleep(for: .seconds(wait))
             guard !_Concurrency.Task.isCancelled else { return }
+            await self?.startAutomaticGeneration()
+        }
+    }
+
+    private func startAutomaticGeneration() {
+        automaticGeneration = _Concurrency.Task { [weak self] in
             await self?.refreshTodayIfSettled()
         }
     }
@@ -177,6 +191,8 @@ final class DailySummaryCoordinator {
         generation.cancel()
         automaticRefresh?.cancel()
         automaticRefresh = nil
+        automaticGeneration?.cancel()
+        automaticGeneration = nil
         isGenerating = false
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.backgroundTaskIdentifier)
         lastUserFacingError = nil
@@ -284,10 +300,17 @@ final class DailySummaryCoordinator {
             lastUserFacingError = nil
             Log.info(Log.ai, "Daily Summary updated (\(isAutomatic ? "automatic" : "requested"))")
             return .success
+        } catch AIError.cancelled {
+            // Stopped, not failed: no back-off, no "try again later" banner.
+            await store.markDailySummaryInterrupted(request)
+            return .failed(.cancelled)
         } catch let error as AIError {
             await store.markDailySummaryFailed(request)
             Log.info(Log.ai, "Daily Summary failed: \(String(describing: error))")
             return .failed(error)
+        } catch is CancellationError {
+            await store.markDailySummaryInterrupted(request)
+            return .failed(.cancelled)
         } catch {
             await store.markDailySummaryFailed(request)
             return .failed(.backendUnavailable)

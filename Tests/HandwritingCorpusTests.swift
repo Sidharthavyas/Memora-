@@ -236,11 +236,12 @@ final class HandwritingCorpusTests: XCTestCase {
     }
 
     // Baseline thresholds — updated only with a measured reason.
-    // Measured 2026-10-09, iOS 26.5 simulator: mean CER 0.088, mean WER 0.432,
-    // 1 of 9 critical tokens misread ("9" in "room 404 at 9 am").
-    static let maximumMeanCER = 0.11
-    static let maximumMeanWER = 0.50
-    static let maximumCriticalMisreads = 1
+    // 2026-10-09 (correction off): mean CER 0.088, WER 0.432, 1 critical misread.
+    // 2026-10-11 (correction on, empty-reading fallback): mean CER 0.057,
+    // WER 0.253, 0 of 9 critical tokens misread.
+    static let maximumMeanCER = 0.075
+    static let maximumMeanWER = 0.32
+    static let maximumCriticalMisreads = 0
 
     // MARK: Meaning survives recognition
 

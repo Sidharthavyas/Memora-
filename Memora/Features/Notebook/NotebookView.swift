@@ -219,6 +219,12 @@ struct NotebookView: View {
             ForEach(placedMarkers(inViewportHeight: geo.size.height)) { placed in
                 MarginMarkerChip(marker: placed.marker) {
                     activeMarker = placed.marker
+                } onSwipeAway: {
+                    let marker = placed.marker
+                    Task {
+                        let message = await engine.swipeAway(marker)
+                        toast.show(message)
+                    }
                 }
                 .position(x: markerX(in: geo.size.width), y: placed.y)
                 .transition(.opacity.combined(with: .offset(x: -10)))
@@ -311,10 +317,44 @@ struct NotebookView: View {
 struct MarginMarkerChip: View {
     let marker: MarginMarker
     let action: () -> Void
+    /// Swiped left: the chip goes, and what it pointed at is kept in Tasks.
+    var onSwipeAway: (() -> Void)? = nil
 
     @Environment(\.tokens) private var tokens
+    @State private var dragX: CGFloat = 0
+
+    /// Far enough left that it was meant, short of a stray graze.
+    private let swipeThreshold: CGFloat = 44
 
     var body: some View {
+        chip
+            .offset(x: min(0, dragX))
+            .opacity(1 - Double(min(1, max(0, -dragX) / 120)) * 0.6)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        // Only a leftward, mostly horizontal drag moves the chip.
+                        guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                        dragX = value.translation.width
+                    }
+                    .onEnded { value in
+                        if value.translation.width < -swipeThreshold,
+                           abs(value.translation.width) > abs(value.translation.height),
+                           let onSwipeAway {
+                            withAnimation(.easeOut(duration: 0.18)) { dragX = -160 }
+                            Haptics.shared.selectionChanged()
+                            onSwipeAway()
+                        } else {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { dragX = 0 }
+                        }
+                    }
+            )
+            .accessibilityAction(named: Text(marker.kind == .manual ? "Add to Tasks and hide" : "Keep in Tasks and hide")) {
+                onSwipeAway?()
+            }
+    }
+
+    private var chip: some View {
         Button(action: action) {
             HStack(spacing: 6) {
                 Circle()

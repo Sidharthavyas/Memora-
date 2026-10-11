@@ -1165,6 +1165,57 @@ actor NotebookStore {
         save("mark Daily Summary generating")
     }
 
+    /// Names and terms the reader uses, for the recogniser's `customWords`.
+    ///
+    /// Only from clean sources: people and projects the Daily Summary named,
+    /// and words the reader *typed*. Never from handwriting readings — those
+    /// contain misreads ("Praduction"), and feeding them back would teach the
+    /// recogniser its own mistakes. Most frequent first, capped.
+    func recognitionVocabulary(limit: Int = 200) -> [String] {
+        var counts: [String: Int] = [:]
+        func add(_ word: String) {
+            let trimmed = word.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+            guard trimmed.count >= 2, trimmed.count <= 40 else { return }
+            counts[trimmed, default: 0] += 1
+        }
+        let notes = (try? modelContext.fetch(FetchDescriptor<Note>())) ?? []
+        for note in notes {
+            note.people.forEach(add)
+            note.projects.forEach(add)
+            if note.sourceKind == .typed {
+                note.recognisedText
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" })
+                    .map(String.init)
+                    .filter { ($0.first?.isUppercase ?? false) && $0.count >= 3 }
+                    .forEach(add)
+            }
+        }
+        let summaries = (try? modelContext.fetch(FetchDescriptor<DailySummary>())) ?? []
+        for summary in summaries {
+            summary.people.forEach(add)
+            summary.projects.forEach(add)
+        }
+        return counts
+            .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+            .prefix(limit)
+            .map(\.key)
+    }
+
+    /// A request that was cancelled or interrupted is not a failure: nothing
+    /// went wrong with the summary, the work simply stopped. The day goes back
+    /// to waiting for one, with no failure back-off and no banner.
+    func markDailySummaryInterrupted(_ request: DailySummaryRequest) {
+        let key = request.date
+        let descriptor = FetchDescriptor<DailySummary>(
+            predicate: #Predicate { $0.dateKey == key }
+        )
+        guard let record = try? modelContext.fetch(descriptor).first,
+              record.state == .generating else { return }
+        record.state = record.generatedAt == nil ? .pending : .stale
+        record.isStale = true
+        save("mark Daily Summary interrupted")
+    }
+
     func markDailySummaryFailed(_ request: DailySummaryRequest) {
         let key = request.date
         let descriptor = FetchDescriptor<DailySummary>(
@@ -2014,6 +2065,14 @@ actor NotebookStore {
         modelContext.delete(note)
         save("delete note \(Log.tag(id))")
         return taskIDs
+    }
+
+    /// When a detected event starts, for turning its chip into a dated task.
+    func eventSchedule(id: UUID?) -> (start: Date, isAllDay: Bool)? {
+        guard let id else { return nil }
+        let descriptor = FetchDescriptor<NoteEvent>(predicate: #Predicate { $0.id == id })
+        guard let event = try? modelContext.fetch(descriptor).first else { return nil }
+        return (event.startDate, event.isAllDay)
     }
 
     func resolveDetection(id: UUID) {

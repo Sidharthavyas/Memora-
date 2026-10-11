@@ -169,6 +169,48 @@ final class CalendarFlowUITests: MemoraUITestCase {
         XCTAssertEqual(saved.first.map { Calendar.current.component(.hour, from: $0.startDate) }, 16, "Booked at the old time")
     }
 
+    // MARK: Calendar tab
+
+    /// Regression: a task added to Calendar never appeared on its day in
+    /// Memora's Calendar tab, which showed only detected events.
+    func testADatedTaskAppearsOnItsDayAndCanBeAddedFromThere() throws {
+        try requireRunnerCalendarAccess()
+        let calendar = Calendar.current
+        let due = calendar.date(byAdding: .day, value: 2, to: calendar.startOfDay(for: Date()))!
+        let dayName = due.formatted(.dateTime.day().month(.wide))          // e.g. "13 October"
+        let line = "Submit the project before \(dayName)"
+
+        launch(LaunchOptions(startTab: "notebook", note: line))
+        waitForShell()
+        _ = app.buttons.matching(NSPredicate(format: "label CONTAINS 'detected: Submit the project'")).firstMatch
+            .waitForExistence(timeout: 12)
+        open("Calendar")
+
+        // Day cells are labelled with the full date.
+        let label = due.formatted(.dateTime.weekday(.wide).month(.wide).day())
+        let cell = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", label)).firstMatch
+        if !cell.waitForExistence(timeout: 5) {
+            app.buttons["Next month"].tap()                              // the date fell in next month
+        }
+        XCTAssertTrue(cell.waitForExistence(timeout: 5), "No day cell for \(label)")
+        cell.tap()
+
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Submit the project'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5), "The dated task is not on its day")
+        screenshot("Calendar day with the task")
+
+        let add = app.buttons.matching(NSPredicate(format: "label == 'Add to Calendar'")).firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 3), "No way to add the task from its day")
+        add.tap()
+        XCTAssertTrue(app.navigationBars["Add to Calendar"].waitForExistence(timeout: 5))
+        confirmAdd()
+
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS 'On your calendar'")).firstMatch
+                        .waitForExistence(timeout: 5), "After adding, the day does not show it as on the calendar")
+        XCTAssertEqual(createdEvents(titled: "Submit the project").count, 1)
+        screenshot("Calendar day after adding")
+    }
+
     // MARK: Nothing to schedule
 
     func testNegationsAndCancellationsOfferNothingToSchedule() throws {

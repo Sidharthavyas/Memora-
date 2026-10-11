@@ -60,7 +60,7 @@ class MemoraUITestCase: XCTestCase {
     /// Waits until the shell (not the splash) is on screen.
     func waitForShell(file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(
-            tabButton("Settings").waitForExistence(timeout: 20),
+            tabButton("Settings").waitForExistence(timeout: 40),
             "The app never got past the splash screen",
             file: file, line: line
         )

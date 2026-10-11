@@ -254,6 +254,20 @@ struct NotebookExportService {
         context.strokePath()
     }
 
+    /// The drawing as it looks on white paper.
+    ///
+    /// PencilKit flips ink for dark mode when it renders, using whatever
+    /// appearance is current. Exported in dark mode, black ink came out
+    /// near-white on the white PDF page — pages a reader could barely see.
+    /// An export is always paper, so it is always rendered light.
+    static func lightImage(of drawing: PKDrawing, from rect: CGRect, scale: CGFloat = 2) -> UIImage {
+        var image = UIImage()
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            image = drawing.image(from: rect, scale: scale)
+        }
+        return image
+    }
+
     private static func renderSegmentContent(
         _ segment: NotebookStore.ExportSegmentSnapshot,
         visibleY: ClosedRange<CGFloat>,
@@ -269,8 +283,7 @@ struct NotebookExportService {
                 height: visibleY.upperBound - visibleY.lowerBound
             )
             if crop.intersects(drawing.bounds.insetBy(dx: -20, dy: -20)) {
-                let image = drawing.image(from: crop, scale: 2)
-                image.draw(in: crop)
+                Self.lightImage(of: drawing, from: crop).draw(in: crop)
             }
         }
 

@@ -185,6 +185,36 @@ final class SummaryIntegrityTests: XCTestCase {
         }
     }
 
+    /// Regression: a summary request stopped part-way (new writing, the app
+    /// going to the background) used to be recorded as a failure, which
+    /// backed the day off for 15+ minutes and showed "Memora will try the
+    /// Daily Summary again later". Stopped is not failed.
+    func testAnInterruptedRequestIsNotAFailure() async {
+        await write("Send Priya the scope")
+        let interrupted = DailySummaryCoordinator(
+            client: ScriptedSummaryClient(.failure(.cancelled)), store: store, settings: settings())
+        _ = await interrupted.generateNow()
+
+        let record = todaysRecord()
+        XCTAssertNotEqual(record?.state, .failed, "An interruption was recorded as a failure")
+        XCTAssertEqual(record?.retryCount, 0, "An interruption counted towards the back-off")
+        XCTAssertNil(record?.lastFailureAt)
+
+        // And the very next attempt goes straight through.
+        let next = DailySummaryCoordinator(
+            client: ScriptedSummaryClient(.summary("Priya needs the scope.", tasks: [], events: [])),
+            store: store, settings: settings())
+        let outcome = await next.generateNow()
+        XCTAssertEqual(outcome, .updated)
+    }
+
+    func testTheReleaseBuildWaitsLongEnoughForARealSummary() {
+        // A day's summary measures 15–40 s and the Worker allows 45 s per model
+        // attempt; the old 20 s production timeout failed most real summaries.
+        XCTAssertGreaterThanOrEqual(AppConfig.requestTimeout(for: .production), 60)
+        XCTAssertGreaterThanOrEqual(AppConfig.requestTimeout(for: .staging), 60)
+    }
+
     func testMalformedSummaryJSONIsRejected() {
         let missingSummary = #"{"schema_version":1,"date":"2026-10-09"}"#
         XCTAssertThrowsError(try JSONDecoder().decode(DailySummaryResponse.self, from: Data(missingSummary.utf8)))

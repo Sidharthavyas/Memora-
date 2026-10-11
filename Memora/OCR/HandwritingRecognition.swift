@@ -70,16 +70,24 @@ struct HandwritingRecognitionContext: Sendable, Equatable {
     /// never used to guess at content.
     var pageIndex: Int?
 
+    /// Words the reader actually uses that no dictionary knows — names,
+    /// products, jargon — taken from their own notebook. With language
+    /// correction on, Vision corrects *towards* these instead of turning
+    /// "Nidhi" into the nearest English word.
+    var vocabulary: [String]
+
     init(
         region: CGRect? = nil,
         previousText: String? = nil,
         languages: [String] = HandwritingRecognitionContext.defaultLanguages,
-        pageIndex: Int? = nil
+        pageIndex: Int? = nil,
+        vocabulary: [String] = []
     ) {
         self.region = region
         self.previousText = previousText
         self.languages = languages
         self.pageIndex = pageIndex
+        self.vocabulary = vocabulary
     }
 
     /// English first, then whatever the reader's device is set to. The list is
@@ -143,6 +151,12 @@ enum RecognitionTuning {
 
     /// Vision requests allowed to be in flight at once across the notebook.
     static let maxConcurrentRecognitions = 2
+
+    /// How long the pen must stay still before Memora offers "Add as task"
+    /// for writing it found nothing in. Reading still happens after
+    /// `debounceInterval`; only the *offer* waits, so it stops jumping from
+    /// paragraph to paragraph while the reader is still writing.
+    static let actionableOfferDelay: TimeInterval = 4
 }
 
 /// An engine that can read handwriting.

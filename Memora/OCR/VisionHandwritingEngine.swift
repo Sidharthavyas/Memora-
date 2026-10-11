@@ -43,7 +43,7 @@ struct VisionHandwritingEngine: HandwritingRecognizing {
         // page holds many notes and reading all of them as one block would be
         // both slower and less accurate.
         let region = context.region ?? drawing.bounds
-        let text = try await recognizer.recognise(drawing: drawing, rect: region)
+        let text = try await recognizer.recognise(drawing: drawing, rect: region, vocabulary: context.vocabulary)
 
         // Confidence is deliberately not reported. Vision buckets it (0.3,
         // 0.5, 1.0) and returns 1.0 for readings that are plainly wrong, so

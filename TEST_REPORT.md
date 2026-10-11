@@ -174,3 +174,33 @@ tappable on their text.
 - **Skipped (2):** pre-existing trackpad tests that apply to only one device
   type and skip themselves on the other. They are not related to this work.
 - **Backend:** 41 passed, 0 failed.
+
+---
+
+# Round 2 — feedback from live iPad testing (11 October 2026)
+
+Source: five pages written with Apple Pencil in Memora on an iPad, exported as
+PDF, plus the tester's notes. These pages are now the project's first **real**
+handwriting fixtures (`Tests/Fixtures/RealHandwriting`, `RealHandwritingTests`).
+
+| Reported | Root cause found | Fix | Proof |
+|---|---|---|---|
+| Daily summary "doesn't work most of the time" | (1) The App Store/TestFlight build gave up after **20 s**; a day's summary takes 15–40 s (live check: 8.8 s for one tiny note) and the Worker allows 45 s per attempt. (2) New writing **cancelled the in-flight request**, which was recorded as a failure, backed off 15+ min and showed "Memora will try the Daily Summary again later". | Release timeout 90 s; writing only restarts the waiting timer, never an in-flight request; a cancelled request is "interrupted", not "failed" (no back-off, no banner) | `testAnInterruptedRequestIsNotAFailure`, `testTheReleaseBuildWaitsLongEnoughForARealSummary` |
+| Added to Calendar, not shown on that day | The Calendar tab read only detected *events*; tasks added to Calendar were invisible there | Dated tasks shown on their day (filled dot when on your calendar, outline + Add otherwise), never duplicated with their event | `CalendarTabTests` (4), UI `testADatedTaskAppearsOnItsDayAndCanBeAddedFromThere` (real EventKit) |
+| Recognition worse than Pages | Vision ran with language correction **off** | Correction on + the reader's own names/terms as `customWords` (from AI-named people/projects and typed text only — never from misreads) + raw reading when the corrected one comes back empty | Real pages: **WER 0.44 → 0.28, CER ≈0.14 → 0.061**; synthetic corpus WER 0.43 → 0.25, critical misreads 1 → 0; "today dt 12PM" → "today at 12PM" (understood as 12 PM) |
+| "Add as task" pops up 4–5 times while writing | Offered after every 0.8 s pause, jumping to each new block | Offered only after 4 s of stillness, cancelled by writing again; **swipe left** keeps the writing in Today's Tasks (dated if it was a date) and hides the chip; never re-offered | `testTheAddAsTaskOfferWaitsUntilWritingSettles`, `testWritingAgainCancelsAPendingOffer`, `testSwipingTheOfferAwayKeepsItAsATask`, `testSwipingADetectedDateKeepsItAsADatedTask` |
+| Settings feels laggy | Each of ~21 rows drew its icon on its own live Liquid Glass layer (backdrop sampling + shine + shadow) on top of a glass panel | Icon tiles are flat tinted tiles (the Reduce Transparency look); large panels unchanged | Simulator cannot measure hitches — **confirm on the iPad** (Instruments → Animation Hitches) |
+| (found in the PDF) Pages 7 and 9 exported almost invisible | PencilKit renders ink for the current appearance; exporting in dark mode drew black ink near-white on white paper | Exports always render ink as on white paper | `ExportInkTests` |
+| Pen options limited | — | Left as is, as requested | — |
+
+**Measured recognition strategies** (word error rate; real pages / synthetic corpus):
+correction off 0.37 / 0.36 · on 0.28 / 0.21 · on with empty fallback (shipped) 0.28 / 0.21 ·
+word-by-word merge 0.28 / 0.27.
+
+**Still to confirm on the iPad:** the Settings scroll smoothness; summaries
+arriving after writing for a while; the swipe gesture feel with Apple Pencil
+and finger; recognition on new handwriting.
+
+New in `Scripts/run_device.sh`: `--personal` installs a development build on a
+plugged-in device with your free personal team (no WeatherKit/iCloud; uses the
+deployed backend), without touching the client's Apple account.

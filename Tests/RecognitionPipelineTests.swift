@@ -267,6 +267,88 @@ final class RecognitionPipelineTests: XCTestCase {
         XCTAssertEqual(events?.map(\.title), ["Dentist"])
     }
 
+    // MARK: "Add as task" offer
+
+    private func manualMarkers() -> [MarginMarker] { engine.markers.filter { $0.kind == .manual } }
+
+    /// Refreshes the margin and checks, in order, until true or timed out —
+    /// nothing is left running after the test ends.
+    private func markersEventually(timeout: TimeInterval = 9, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date.now.addingTimeInterval(timeout)
+        while Date.now < deadline {
+            await engine.refreshMarkers()
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        return condition()
+    }
+
+    /// Regression: the offer used to appear after every 0.8 s pause, so it
+    /// popped up four or five times while a page was still being written.
+    func testTheAddAsTaskOfferWaitsUntilWritingSettles() async {
+        let ocr = ScriptedOCR(readings: [3: "Weekend ideas hike museum books"])
+        await makeEngine(ocr: ocr)
+
+        write(ink(strokes: 3))
+        _ = await eventually { self.handwritingTexts() == ["Weekend ideas hike museum books"] }
+        await engine.refreshMarkers()
+        XCTAssertTrue(manualMarkers().isEmpty, "Offered while the writing had only just paused")
+
+        let offered = await markersEventually { !self.manualMarkers().isEmpty }
+        XCTAssertTrue(offered, "Never offered once the writing settled")
+        XCTAssertEqual(manualMarkers().count, 1, "Offered more than once")
+    }
+
+    func testWritingAgainCancelsAPendingOffer() async {
+        let ocr = ScriptedOCR(readings: [3: "Weekend ideas hike museum books", 4: "Weekend ideas hike museum books and films"])
+        await makeEngine(ocr: ocr)
+
+        write(ink(strokes: 3))
+        _ = await eventually { !self.handwritingTexts().isEmpty }
+        try? await Task.sleep(for: .seconds(2))
+        engine.writingBegan(inSegment: segmentID)     // pen down again before the offer
+        try? await Task.sleep(for: .seconds(3.5))
+        await engine.refreshMarkers()
+        XCTAssertTrue(manualMarkers().isEmpty, "Offered while the reader was writing")
+        engine.writingEnded(inSegment: segmentID, drawing: ink(strokes: 4))
+    }
+
+    /// Swiping the offer away keeps the writing as a task (option B).
+    func testSwipingTheOfferAwayKeepsItAsATask() async {
+        let ocr = ScriptedOCR(readings: [3: "Weekend ideas hike museum books"])
+        await makeEngine(ocr: ocr)
+        write(ink(strokes: 3))
+        let offered = await markersEventually { !self.manualMarkers().isEmpty }
+        guard offered, let marker = manualMarkers().first else { return XCTFail("No offer to swipe") }
+
+        let message = await engine.swipeAway(marker)
+        XCTAssertEqual(message, "Added to Tasks")
+        XCTAssertTrue(manualMarkers().isEmpty, "The chip stayed after swiping")
+        XCTAssertEqual(taskTexts(), ["Weekend ideas hike museum books"])
+
+        // And it is not offered again.
+        try? await Task.sleep(for: .seconds(1))
+        await engine.refreshMarkers()
+        XCTAssertTrue(manualMarkers().isEmpty, "The same writing was offered again")
+    }
+
+    func testSwipingADetectedDateKeepsItAsADatedTask() async {
+        let ocr = ScriptedOCR(readings: [3: "Dentist next Friday at 11:30 am"])
+        await makeEngine(ocr: ocr)
+        write(ink(strokes: 3))
+        let found = await markersEventually(timeout: 6) {
+            self.engine.markers.contains { $0.kind == .event || $0.kind == .meeting }
+        }
+        guard found, let marker = engine.markers.first(where: { $0.kind == .event || $0.kind == .meeting }) else {
+            return XCTFail("No event chip: \(engine.markers.map(\.kind))")
+        }
+        _ = await engine.swipeAway(marker)
+        let tasks = (try? ModelContext(container).fetch(FetchDescriptor<NoteTask>())) ?? []
+        XCTAssertEqual(tasks.map(\.text), ["Dentist"])
+        XCTAssertNotNil(tasks.first?.dueDate, "The date was lost when the chip was swiped")
+        XCTAssertFalse(engine.markers.contains { $0.id == marker.id })
+    }
+
     // MARK: Many topics
 
     func testSeveralTopicsInOneNoteBecomeSeparateItems() async {

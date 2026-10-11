@@ -130,6 +130,8 @@ final class NotebookEngine {
     /// Recognition waits out a longer pause: the pen lifts many times inside
     /// one sentence, and recognising a half-written word is worse than waiting.
     private let recognitionDebouncer = KeyedDebouncer(seconds: RecognitionTuning.debounceInterval)
+    /// Holds back the "Add as task" offer until writing has settled.
+    private let offerDebouncer = KeyedDebouncer(seconds: RecognitionTuning.actionableOfferDelay)
 
     /// Segments touched since the last save.
     private var dirtySegmentIDs: Set<UUID> = []
@@ -535,7 +537,11 @@ final class NotebookEngine {
         // Only cancel recognition for the segment the user resumed writing in.
         // A pending OCR pass in another segment must not be lost just because
         // the Pencil crossed a segment boundary.
-        Task { await recognitionDebouncer.cancel(key: segmentID) }
+        Task {
+            await recognitionDebouncer.cancel(key: segmentID)
+            // Writing again: whatever was about to be offered is not finished.
+            await offerDebouncer.cancel(key: segmentID)
+        }
     }
 
     /// Captures the live PencilKit drawing on every canvas change without
@@ -851,6 +857,9 @@ final class NotebookEngine {
         // above it was about is what keeps the reference intact.
         var carriedAnchor: NoteItemExtractor.Anchor?
         var previousRegionBottom: CGFloat?
+        // The reader's own names and terms, read once per pass.
+        let vocabulary = await store.recognitionVocabulary()
+        var pendingOffers: [(UUID, NotebookLocation)] = []
 
         for region in regions {
             guard !Task.isCancelled else { return }
@@ -880,7 +889,8 @@ final class NotebookEngine {
                 rect: region.bounds,
                 context: HandwritingRecognitionContext(
                     region: region.bounds,
-                    pageIndex: segment.index + 1
+                    pageIndex: segment.index + 1,
+                    vocabulary: vocabulary
                 )
             )
             let text = reading.text
@@ -931,12 +941,12 @@ final class NotebookEngine {
                 if !text.isEmpty { await intelligence.enqueue(noteID: noteID) }
 
                 // 6. Writing that read cleanly and yielded nothing still gets
-                //    a door. The store decides whether one is warranted — it
-                //    is the only thing that can see whether step 4 or an
-                //    earlier backend reply already left a task here — and it
-                //    keeps at most one open in the notebook at a time.
+                //    a door — but not yet. Offering it after every short pause
+                //    put the chip up four or five times while a page was
+                //    still being written; it is collected here and offered
+                //    once the pen has been still for a few seconds.
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    await store.markNoteActionable(noteID: noteID, location: location)
+                    pendingOffers.append((noteID, location))
                 }
             } else {
                 carriedAnchor = nil
@@ -952,6 +962,74 @@ final class NotebookEngine {
         )
         cancelNotifications(for: removedHandwritingTasks)
         await refreshMarkers()
+        scheduleActionableOffers(pendingOffers, in: segmentID, readingOf: drawing)
+    }
+
+    /// Offers "Add as task" once the writing has settled, and only if the
+    /// page still holds the ink that was read. The store decides whether an
+    /// offer is warranted and keeps at most one open in the notebook.
+    private func scheduleActionableOffers(
+        _ offers: [(UUID, NotebookLocation)],
+        in segmentID: UUID,
+        readingOf drawing: PKDrawing
+    ) {
+        guard !offers.isEmpty else { return }
+        Task { [weak self] in
+            await self?.offerDebouncer.schedule(key: segmentID) { [weak self] in
+                await self?.offerIfStillCurrent(offers, in: segmentID, readingOf: drawing)
+            }
+        }
+    }
+
+    private func offerIfStillCurrent(
+        _ offers: [(UUID, NotebookLocation)],
+        in segmentID: UUID,
+        readingOf drawing: PKDrawing
+    ) async {
+        guard !isWriting, let segment = segment(withID: segmentID), segment.drawing == drawing else { return }
+        for (noteID, location) in offers {
+            await store.markNoteActionable(noteID: noteID, location: location)
+        }
+        await refreshMarkers()
+    }
+
+    /// Swiping a margin chip away. Nothing the reader wrote is lost: the
+    /// writing goes into Today's Tasks (dated, if the chip was a date) and
+    /// the chip is gone. Returns what to tell the reader.
+    func swipeAway(_ marker: MarginMarker) async -> String {
+        guard let noteID = marker.noteID else {
+            await resolveMarker(marker.id)
+            return "Hidden"
+        }
+        switch marker.kind {
+        case .unrecognised:
+            await resolveMarker(marker.id)
+            return "Hidden"
+        case .event, .meeting:
+            let schedule = await store.eventSchedule(id: marker.relatedEventID)
+            _ = await store.addTaskFromDetection(
+                noteID: noteID, text: marker.title,
+                dueDate: schedule?.start, dueHasTime: schedule.map { !$0.isAllDay } ?? false
+            )
+            await resolveMarker(marker.id)
+            return "Added to Tasks"
+        case .task, .reminder:
+            if marker.relatedTaskID == nil {
+                _ = await store.addTaskFromDetection(noteID: noteID, text: marker.title)
+            }
+            await resolveMarker(marker.id)
+            return "Kept in Tasks"
+        case .manual:
+            // "Add as task": the writing becomes a task, as tapping
+            // "Keep as a task" in its sheet would do.
+            _ = await store.addTaskFromDetection(noteID: noteID, text: marker.title)
+            await resolveMarker(marker.id)
+            return "Added to Tasks"
+        default:
+            // People, projects, important points: nothing to do, just hide it.
+            await resolveMarker(marker.id)
+            return "Hidden"
+        }
     }
 
     /// Whether an unreadable region was probably *writing*.

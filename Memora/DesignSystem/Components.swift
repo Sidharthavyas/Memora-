@@ -457,10 +457,23 @@ struct SettingsRow<Accessory: View>: View {
     var body: some View {
         HStack(spacing: 14) {
             if let icon {
+                // A flat tinted tile — the same look the glass takes under
+                // Reduce Transparency — not a live glass effect. Settings has
+                // twenty-odd of these sitting *on* a glass panel: each one was
+                // its own backdrop-sampling Liquid Glass layer with a shine
+                // overlay and a shadow, redrawn on every frame of a scroll,
+                // which is why Settings felt laggy next to Home.
                 Glyph(icon, size: 17)
                     .foregroundStyle(tokens.ink2)
                     .frame(width: 30, height: 30)
-                    .glassSurface(.g1, cornerRadius: 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(tokens.glassTint(.g1))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(tokens.glassBorder, lineWidth: 0.5)
+                    )
             }
 
             VStack(alignment: .leading, spacing: 1) {

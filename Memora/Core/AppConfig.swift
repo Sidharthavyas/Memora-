@@ -70,7 +70,7 @@ struct AppConfig: Sendable {
                 apiBaseURL: url,
                 logLevel: .debug,
                 showsDebugTools: true,
-                aiRequestTimeout: 75
+                aiRequestTimeout: requestTimeout(for: .development)
             )
         case .staging:
             return AppConfig(
@@ -78,7 +78,7 @@ struct AppConfig: Sendable {
                 apiBaseURL: url,
                 logLevel: .info,
                 showsDebugTools: true,
-                aiRequestTimeout: 60
+                aiRequestTimeout: requestTimeout(for: .staging)
             )
         case .production:
             return AppConfig(
@@ -86,8 +86,20 @@ struct AppConfig: Sendable {
                 apiBaseURL: url,
                 logLevel: .error,
                 showsDebugTools: false,
-                aiRequestTimeout: 20
+                aiRequestTimeout: requestTimeout(for: .production)
             )
+        }
+    }
+
+    /// How long a Daily Summary request may take. Production was 20 s —
+    /// shorter than one Worker model attempt (45 s) and than a real day's
+    /// summary (15–40 s measured) — so the TestFlight/App Store build gave
+    /// up on most summaries. Nothing waits on this: writing never blocks.
+    static func requestTimeout(for kind: AppEnvironmentKind) -> TimeInterval {
+        switch kind {
+        case .development: return 75
+        case .staging: return 75
+        case .production: return 90
         }
     }
 
