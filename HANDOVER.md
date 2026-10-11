@@ -51,7 +51,10 @@ and the steps under each one say the same thing in words.
 - **Tests:** about 390 unit + UI tests, all passing on the iPad Pro 13-inch
   simulator. Measured baselines and the full bug history are in
   **`TEST_REPORT.md`**.
-- The work branch has not been merged into `main` yet (see §5).
+- All work is merged into **`main`** (pull request #2, 11 Oct).
+- **Uploading needs no Mac:** GitHub → Actions → **Upload to TestFlight** → Run
+  workflow. First run 11 Oct uploaded build **1.0 (5)** in ~2 minutes and it
+  landed in the Testing group automatically (§6b).
 
 **What works (delivered)**
 
@@ -181,8 +184,8 @@ flowchart TD
 
 | Branch | What it is |
 |---|---|
-| `manual-task-fallback-and-recognition-hardening` | **Current work.** Everything delivered to the client is here. |
-| `main` | Older. Merge the work branch into it when you are happy (open a PR on GitHub). |
+| `main` | **Current.** Everything delivered to the client; the TestFlight workflow runs from here. |
+| `manual-task-fallback-and-recognition-hardening` | Merged into `main` (PR #2). New work: branch from `main`. |
 | `iphone-duo-support` | Held for the paid iPhone Duo job (one small change so far). Do not merge until the client approves. |
 
 ---
@@ -227,7 +230,8 @@ account. The team API key can sign, so the upload script runs on a Mac in
 GitHub's cloud instead.
 
 **Use it:** GitHub → `Sidharthavyas/Memora-` → **Actions** → **Upload to
-TestFlight** → **Run workflow** (pick the branch). About 10–15 minutes; the
+TestFlight** → **Run workflow** (branch `main`). Verified 11 Oct 2026: build
+1.0 (5) uploaded in ~2 min, secrets all set. About 10–15 minutes; the
 build number is chosen automatically. Then add the build to the Testing group
 as usual. The `.ipa` is kept as a downloadable artifact for 30 days.
 

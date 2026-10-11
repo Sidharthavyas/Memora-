@@ -31,8 +31,10 @@ screen at a time.
 
 ## State (2026-10-11) — see HANDOVER.md §2 first
 
-- Work branch `manual-task-fallback-and-recognition-hardening` (not yet merged
-  to `main`). `iphone-duo-support` holds a held-back iPhone Duo change — paid
+- `main` holds all work (PR #2 merged 11 Oct). Uploads: GitHub Actions
+  "Upload to TestFlight" (`.github/workflows/testflight.yml`, secrets set,
+  verified — build 1.0 (5)); the developer's Apple ID cannot sign or use Xcode
+  Cloud (Individual team; Certificates, IDs & Profiles is Account Holder only). `iphone-duo-support` holds a held-back iPhone Duo change — paid
   add-on; do not merge without the user saying the client approved.
 - Builds 1.0 (1)–(3) uploaded; build 3 = tag `v1.0-build3`.
   `CURRENT_PROJECT_VERSION = 4` (dismiss × on Home, iCloud page) — not yet
